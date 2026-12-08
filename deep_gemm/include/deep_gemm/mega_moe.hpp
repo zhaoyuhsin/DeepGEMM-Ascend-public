@@ -19,6 +19,10 @@
 
 namespace deep_gemm::mega_moe {
 
+#ifndef DEEP_GEMM_M128_RAIL_METADATA
+#define DEEP_GEMM_M128_RAIL_METADATA 0
+#endif
+
 using layout::BLOCK_N;
 using layout::kNumCompletionMBlocks;
 
@@ -1606,6 +1610,9 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
          static_cast<layout::PodUnionSync>(kPodUnionSync)},
         kNumMaxProgressBlocks};
     constexpr auto& kConfig = kWorkspace.config;
+    constexpr bool kRailMetadata = DEEP_GEMM_M128_RAIL_METADATA != 0;
+    static_assert(not kRailMetadata or (kLowLatency and kConfig.pod_union_m128 and
+        kNumRanks == 64 and kNumExperts == 384 and kNumTopk == 6 and kNumMaxTokensPerRank == 256));
     static_assert(kWorkspace.num_max_progress_blocks >= kConfig.get_num_max_progress_blocks());
     static_assert(kPodUnionSync == 0 or (kPodUnionSync >= 2 and kPodUnionSync <= static_cast<uint32_t>(layout::PodUnionSync::kV5M128)));
     static_assert(not kConfig.pod_union_m128 or (DEEP_GEMM_COMBINE_URMA and kNumMaxTokensPerRank == 256));
@@ -1654,7 +1661,58 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
+        if constexpr (kRailMetadata) {
+            constexpr uint32_t kRailWidth = comm::kMetadataRailWidth;
+            constexpr uint32_t kNumServers = kNumRanks / kRailWidth;
+            constexpr uint32_t kNumRoutes = kNumMaxTokensPerRank * kNumTopk;
+            const auto retired = kWorkspace.retired.get_ptr(buffer);
+            const uint64_t prev_epoch = asc_load_dev(&retired->epoch);
+            const uint64_t epoch = prev_epoch + 1;
+            if (core_idx == 0) {
+                asc_vf_call<comm::publish_rail_metadata_source<kWorkspace>>(
+                    dim3(layout::kNumDispatchThreads, 1, 1), buffer, kNumRoutes, epoch);
+                notify<PIPE_V, PIPE_S>(kMetadataDone);
+                wait<PIPE_V, PIPE_S>(kMetadataDone);
+            }
+            if (core_idx < kNumServers) {
+                const uint32_t src_rank = core_idx * kRailWidth + rank_idx % kRailWidth;
+                const uint32_t local_rank_begin = rank_idx / kRailWidth * kRailWidth;
+                const auto src = layout::SymBuffer::map(buffer, src_rank, ub_offsets);
+                const auto published_epoch = kWorkspace.dispatch_epoch.get_ptr(src);
+                comm::wait_until([&]() __aicore__ { return asc_load_dev(published_epoch) >= epoch; },
+                    [&]() __aicore__ { comm::print_peer_timeout(rank_idx, aiv_idx, src_rank,
+                        asc_load_dev(published_epoch), false); });
+                asc_sync_data_barrier(DSB_DDR);
+
+                alignas(32) __ubuf__ int64_t rail_indices[kNumRoutes];
+                alignas(32) __ubuf__ uint32_t rail_weights[kNumRoutes];
+                copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(rail_indices),
+                              kWorkspace.input.topk_idx.template get_ptr<uint8_t>(src),
+                              1, sizeof(rail_indices), sizeof(rail_indices));
+                copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(rail_weights),
+                              kWorkspace.input.topk_weights.template get_ptr<uint8_t>(src),
+                              1, sizeof(rail_weights), sizeof(rail_weights));
+
+                const bool can_reuse = asc_load_dev(&retired->num_experts) == kNumExperts and
+                    kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <=
+                        asc_load_dev(&retired->metadata_end);
+                for (uint32_t peer = local_rank_begin; not can_reuse and peer < local_rank_begin + kRailWidth; ++peer) {
+                    const auto dst = layout::SymBuffer::map(buffer, peer, ub_offsets);
+                    const auto retired_epoch = &kWorkspace.retired.get_ptr(dst)->epoch;
+                    comm::wait_until([&]() __aicore__ { return asc_load_dev(retired_epoch) >= prev_epoch; },
+                        [&]() __aicore__ { comm::print_peer_timeout(rank_idx, aiv_idx, peer,
+                            asc_load_dev(retired_epoch), false); });
+                }
+                notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+                wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
+                asc_vf_call<comm::relay_rail_routes<kWorkspace>>(
+                    dim3(layout::kNumDispatchThreads, 1, 1), buffer, kNumRoutes, src_rank, local_rank_begin,
+                    ub_offsets, rail_indices, rail_weights);
+                notify<PIPE_V, PIPE_S>(kMetadataDone);
+                wait<PIPE_V, PIPE_S>(kMetadataDone);
+            }
+        }
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kRailMetadata>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
             core_idx, ub_offsets, cumulative_local_expert_recv_stats);
     }

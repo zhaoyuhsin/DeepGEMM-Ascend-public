@@ -45,8 +45,13 @@ static void launch_mega_moe(const MegaMoEArgs& args) {
         is_low_latency = num_local_experts <= mega_moe::layout::kNumCompletionMBlocks and
                          num_expected_m_blocks <= mega_moe::layout::kNumCompletionMBlocks;
     }
+    const bool rail_metadata = config.pod_union_m128 and is_low_latency and args.urma_channels != nullptr and
+        config.num_ranks == 64 and config.num_experts == 384 and config.num_topk == 6 and
+        config.num_max_tokens_per_rank == 256 and args.num_tokens == 256 and
+        deep_jit::get_env<bool>("DG_M128_RAIL_METADATA");
     const auto code = std::format(R"(
 #define DEEP_GEMM_COMBINE_URMA {}
+#define DEEP_GEMM_M128_RAIL_METADATA {}
 #include <deep_gemm/mega_moe.hpp>
 
 static void __instantiate() {{
@@ -54,7 +59,7 @@ static void __instantiate() {{
 }}
 
 )",
-        args.urma_channels != nullptr ? 1 : 0,
+         args.urma_channels != nullptr ? 1 : 0, rail_metadata ? 1 : 0,
         config.num_ranks, config.num_experts, config.num_shared_experts, config.num_max_tokens_per_rank,
         config.num_topk, config.hidden, config.intermediate_hidden,
         is_low_latency, workspace.num_max_progress_blocks,

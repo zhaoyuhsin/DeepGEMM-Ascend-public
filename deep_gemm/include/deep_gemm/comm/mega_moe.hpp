@@ -143,8 +143,66 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
     return layout::kPodFixedMSchedule;
 }
 
-// Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+constexpr uint32_t kMetadataRailWidth = 8;
+
+template <const auto& kWorkspace>
+__simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+void publish_rail_metadata_source(__gm__ uint8_t* buffer, uint32_t num_routes, uint64_t epoch) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    for (uint32_t route = threadIdx.x; route < num_routes; route += layout::kNumDispatchThreads) {
+        const auto expert = *kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, route);
+        assert(expert == ~uint32_t{0} or expert < kConfig.num_experts);
+        *kWorkspace.token_dst_metadata.get_ptr(buffer, route) =
+            expert == ~uint32_t{0} ? ~uint32_t{0} : (expert / kExpertsPerRank << 24) | 0x00ffffffu;
+    }
+    asc_threadfence();
+    asc_syncthreads();
+    if (threadIdx.x == 0)
+        asc_stcg(kWorkspace.dispatch_epoch.get_ptr(buffer), epoch);
+}
+
+// Each rail owner bulk-reads one matching rank and redistributes its routes within this server.
+// Reuse the original source-rank slots so prefix construction and Dispatch are unchanged.
+template <const auto& kWorkspace>
+__simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
+void relay_rail_routes(__gm__ uint8_t* buffer, uint32_t num_routes, uint32_t src_rank,
+                       uint32_t local_rank_begin, __ubuf__ const int64_t* ub_offsets,
+                       __ubuf__ const int64_t* ub_indices, __ubuf__ const uint32_t* ub_weights) {
+    constexpr auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    constexpr uint32_t kServerExperts = kMetadataRailWidth * kExpertsPerRank;
+    static_assert(kServerExperts <= layout::kNumDispatchThreads);
+    __ubuf__ uint32_t counts[kServerExperts];
+    const uint32_t thread = threadIdx.x;
+    if (thread < kServerExperts)
+        counts[thread] = 0;
+    asc_syncthreads();
+
+    const uint32_t first_expert = local_rank_begin * kExpertsPerRank;
+    for (uint32_t route = thread; route < num_routes; route += layout::kNumDispatchThreads) {
+        const uint32_t local_expert = static_cast<uint32_t>(ub_indices[route]) - first_expert;
+        if (local_expert >= kServerExperts)
+            continue;
+        const uint32_t slot = asc_atomic_add(counts + local_expert, 1u);
+        const auto dst = layout::SymBuffer::map(buffer, local_rank_begin + local_expert / kExpertsPerRank, ub_offsets);
+        const auto idx = kConfig.get_src_metadata_idx(local_expert % kExpertsPerRank, src_rank, slot,
+                                                      layout::kNumFastSrcSlotsPerExpert);
+        asc_stcg(kWorkspace.fast_src_metadata.get_ptr(dst, idx),
+                 (uint64_t{ub_weights[route]} << 32) | layout::kRecordArrivalBit | route);
+    }
+    asc_threadfence();
+    asc_syncthreads();
+    if (thread < kServerExperts) {
+        const auto dst = layout::SymBuffer::map(buffer, local_rank_begin + thread / kExpertsPerRank, ub_offsets);
+        const auto idx = kConfig.get_expert_recv_idx(src_rank, thread % kExpertsPerRank);
+        asc_stcg(kWorkspace.expert_recv_count.get_ptr(dst, idx), layout::kCountArrivalBit | counts[thread]);
+    }
+}
+
+// Dispatch, source prefixes, and optional reverse mapping share one VF lifetime.
+// Rail mode already published the same count and route slots before entering this VF.
+template <const auto& kWorkspace, bool kLowLatency, bool kRailMetadata = false>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
@@ -155,7 +213,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
 
-    if (core_idx < num_metadata_cores) {
+    if (not kRailMetadata and core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
         const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
         const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;

@@ -218,6 +218,72 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### DSv4.1 Flash：EP64 BS256 的 V5 M128 metadata A/B
+
+使用 [`tests/run_ep64_m128_rail_ab.py`](tests/run_ep64_m128_rail_ab.py) 测试真实 8 节点 × 8 卡。每卡 256 token，使用 balanced 路由、384 个路由专家、Top-6、1 个共享专家、H=5120、I=2304。节点 rank 为 0–7，按实际 POD 组和 Union 端口顺序编号。每台节点内使用设备 0–7。启动前确认整组 64 张卡空闲，并保证各节点可访问同一份源码、wheel 和输出目录。
+
+| 模式 | Metadata | 计算和归并 |
+| --- | --- | --- |
+| A / `flat` | 原版逐 rank 发送，`DG_M128_RAIL_METADATA=0` | V5 M128 + URMA Combine |
+| B / `rail` | 同槽位卡批量拉取路由表，在目的节点的 8 卡内转发，`DG_M128_RAIL_METADATA=1` | V5 M128 + URMA Combine |
+
+**构建一次，供 8 台节点共用。** 在含 Python 3.12、PyTorch 2.10 + 同版本 torch_npu、GCC 13、完整 CANN 9.3.0 的环境里执行。以下路径替换成实际共享目录，每次构建使用新的制品目录。运行环境需可导入 wheel 的依赖（包括 TileLang）。
+
+```bash
+set -e
+REPO=/shared/DeepGEMM-Ascend-public
+ARTIFACTS=/shared/ep64-m128-rail/artifacts-001
+source /usr/local/Ascend/cann-9.3.0/set_env.sh
+cd "$REPO"
+git submodule update --init --recursive
+test ! -e "$ARTIFACTS"
+mkdir -p "$ARTIFACTS/wheel"
+CC=gcc-13 CXX=g++-13 DG_USE_LOCAL_VERSION=0 \
+  python3 setup.py bdist_wheel --dist-dir "$ARTIFACTS/wheel"
+WHEELS=("$ARTIFACTS"/wheel/deep_gemm-*.whl)
+test "${#WHEELS[@]}" -eq 1
+WHEEL=${WHEELS[0]}
+test -f "$WHEEL"
+sha256sum "$WHEEL"
+python3 -m pip install --no-deps --target "$ARTIFACTS/package" "$WHEEL"
+```
+
+若 GCC 13 是单独移植到容器的，构建前还需配置该工具链的运行库和链接搜索路径。已验证的环境使用 `LD_LIBRARY_PATH=/opt/gcc13/lib:$LD_LIBRARY_PATH`、`LIBRARY_PATH=/usr/lib64:$LIBRARY_PATH` 和 `LDFLAGS="-static-libstdc++ -static-libgcc"`。
+
+**在 8 台节点上启动。** 各节点分别将 `NODE_RANK` 设为自己的编号。将主机地址设为 rank 0 节点的可达地址，并将网卡设为集群的数据网口。每次运行都使用全组一致的新输出目录和空闲的 rendezvous 端口。runner 会在本机派生 8 个 worker，直接用 `python3` 启动。
+
+```bash
+set -e
+REPO=/shared/DeepGEMM-Ascend-public
+ARTIFACTS=/shared/ep64-m128-rail/artifacts-001
+RUN_ROOT=/shared/ep64-m128-rail/run-001
+NODE_RANK=0                         # 每台分别设为 0–7
+export MASTER_ADDR=192.0.2.10       # 替换成 rank 0 的实际地址
+export HCCL_SOCKET_IFNAME=data0.173 # 替换成实际数据网口
+export GLOO_SOCKET_IFNAME="$HCCL_SOCKET_IFNAME"
+export SHMEM_UID_SOCK_IFNAME="$HCCL_SOCKET_IFNAME"
+export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+source /usr/local/Ascend/cann-9.3.0/set_env.sh
+export PYTHONPATH="$ARTIFACTS/package"
+export DG_JIT_CACHE_DIR="$(mktemp -d /tmp/deepgemm-m128-rail.XXXXXX)"
+cd /tmp
+
+RUNNER="$REPO/tests/run_ep64_m128_rail_ab.py"
+# 每条命令都在 8 台节点执行，等上一组退出后再开始下一组。
+MASTER_PORT=29973 python3 -u -B "$RUNNER" --node-rank "$NODE_RANK" \
+  --output "$RUN_ROOT/smoke-mte" --smoke mte
+MASTER_PORT=29974 python3 -u -B "$RUNNER" --node-rank "$NODE_RANK" \
+  --output "$RUN_ROOT/smoke-flat" --smoke flat
+MASTER_PORT=29975 python3 -u -B "$RUNNER" --node-rank "$NODE_RANK" \
+  --output "$RUN_ROOT/smoke-rail" --smoke rail
+MASTER_PORT=29976 python3 -u -B "$RUNNER" --node-rank "$NODE_RANK" \
+  --output "$RUN_ROOT/ab" --samples 15 --warmups 10
+```
+
+- `--smoke mte` 用低时延 Base MTE 跑一轮对齐的前向。 `--smoke flat` 和 `--smoke rail` 分别验证两条 V5 M128 + URMA 路径。先确认三个 smoke 都成功，再开始正式 A/B。
+- 正式 A/B 用同一份 wheel 和输入，按 A→B、B→A 两个顺序测量。每个模式每轮先做 10 次无 timer 的预热，再做 15 次 clock-aligned v4 timer 采样，合计每个模式 30 个样本。runner 自动切换 metadata 开关，并逐次核对 BF16 输出、专家接收计数及 URMA 回写行数。
+- `ab/iterations.json` 记录每次的 `rank_min_us`、`rank_max_us` 和最慢 rank。 `ab/summary.json` 对每个模式的 30 个 `rank_max_us` 计算 P50/P95。 `ab/flat/` 和 `ab/rail/` 分别保存该模式最慢一轮的 64 份 v4 trace JSON 和 cycle CSV。排查头开销时对照 `AIV_METADATA`、首笔 `AIV_DISPATCH_ISSUE`、首 tile 的最后一个 `AIV_DISPATCH_SYNC`，以及最终 kernel span。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。
