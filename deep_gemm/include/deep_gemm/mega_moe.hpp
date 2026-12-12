@@ -1316,6 +1316,14 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     constexpr bool kHasSharedExperts = kConfig.num_shared_experts > 0;
     constexpr uint32_t num_first_wave_blocks = ceil_div(kNumAICores, kConfig.get_num_linear1_n_blocks());
+    constexpr bool kProbeM0Prefix = kTimer and kLowLatency and kConfig.num_experts / kConfig.num_ranks == 6
+        and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
+    uint32_t dispatch_probe_mode = 0;
+    if constexpr (kTimer and kLowLatency)
+        if (num_tokens == 32)
+            dispatch_probe_mode = timer.m0_dispatch_probe_mode();
+    const bool observe_prefix = kProbeM0Prefix and (dispatch_probe_mode & 2) != 0;
+    M0PrefixHead m0_prefix;
 
     constexpr uint32_t kNumOutputSFPairs = 2;
     constexpr uint32_t kNumUBAlignmentBytes = 32;
@@ -1389,8 +1397,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     static_assert(wqe_addr + (kCombineWqeRows + 1) * urma::kNumWQEBBBytes <= UBSizeBytes);
     auto jetty_state = reinterpret_cast<__ubuf__ JettyState*>(static_cast<uint64_t>(jetty_state_addr));
     const auto jetty_cache_gm = kWorkspace.urma_jetty_cache.get_ptr(buffer, static_cast<uint64_t>(core_idx) * layout::kJettyCacheBytesPerCore);
+    if (observe_prefix)
+        m0_prefix.jetty_begin = static_cast<int64_t>(asc_get_system_cycle());
     urma::Jetty<kConfig.num_ranks, 1, kCombineWqeRows + 1, kCombineWqeDone> jetty(
         jetty_state, ub_ptr<uint64_t>(1, 1, wqe_addr).ptr(), urma_channels, rank_idx, core_idx, jetty_cache_gm);
+    if (observe_prefix)
+        m0_prefix.jetty_end = static_cast<int64_t>(asc_get_system_cycle());
     const uint32_t batch_rows = num_tokens > 256 ? 32u : kCombineWqeRows;
     const uint32_t overlap_rows = num_tokens <= 128 ? 1u : (num_tokens <= 256 ? 4u : 16u);
     const uint32_t initial_urma_head = jetty_state->head;
@@ -1451,11 +1463,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     bool metadata_ready = false;
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
+    if (observe_prefix)
+        m0_prefix.offsets_wait = static_cast<int64_t>(asc_get_system_cycle());
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
-    uint32_t dispatch_probe_mode = 0;
-    if constexpr (kTimer and kLowLatency)
-        if (num_tokens == 32)
-            dispatch_probe_mode = timer.m0_dispatch_probe_mode();
+    if (observe_prefix)
+        m0_prefix.offsets_ready = static_cast<int64_t>(asc_get_system_cycle());
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
@@ -1518,7 +1530,12 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 return;
 
             uint32_t expert_m_begin;
-            pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
+            const bool observe_expert = observe_head and observe_prefix;
+            if (observe_expert and m0_prefix.first_attempt == 0)
+                m0_prefix.first_attempt = static_cast<int64_t>(asc_get_system_cycle());
+            pull.valid_m = pull.expert.template advance_to<kProbeM0Prefix>(
+                buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready,
+                observe_expert ? &m0_prefix.expert_flag : nullptr);
             if (pull.valid_m == 0)
                 return;
             if (observe_head)
@@ -1705,8 +1722,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         const auto atomic = static_cast<int64_t>(asc_get_system_cycle());
                         timer.observe_m0_dispatch(payload, atomic);
                     }
-                    if (observe_head and dma_end != 0)
+                    if (observe_head and dma_end != 0) {
                         timer.observe_m0_dispatch_head(prefix_observed, dma_begin, dma_end, dma_peer, dma_slot);
+                        if (observe_prefix)
+                            timer.observe_m0_prefix_head(m0_prefix);
+                    }
                 }
             }
             if constexpr (kTimer) {
@@ -1741,6 +1761,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
         // A longer shared phase finishes before consuming routed metadata.
         if (not metadata_ready and (kLowLatency or epi.phase != sched::BlockPhase::kSharedLinear1) and
             asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx)) == layout::kMetadataComplete) {
+            if (observe_prefix and pull.pool_block_idx == 0)
+                m0_prefix.own_metadata_complete = static_cast<int64_t>(asc_get_system_cycle());
             asc_sync_data_barrier(DSB_DDR);
             num_routed_m_blocks = asc_load_dev(routed_m_block_count_ptr) & layout::kCountValueMask;
             if constexpr (kConfig.pod_union_phases)

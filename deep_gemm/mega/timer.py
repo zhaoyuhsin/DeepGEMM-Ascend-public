@@ -10,7 +10,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 12
+TIMER_PROTOCOL_VERSION = 13
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -32,6 +32,9 @@ DYNAMIC_NAMES = DYNAMIC_NAMES_V8 + ['AIV_COMBINE_URMA_SEND', 'AIV_COMBINE_CQE_WA
 OBS_FAMILIES = ('AIC_GMM1_WAIT', 'AIC_GMM2_WAIT', 'AIV_COMBINE_MTE_PREFIX')
 M0_DISPATCH_OBS = ('AIV_DISPATCH_M0_PAYLOAD_OBSERVED', 'AIV_DISPATCH_M0_ATOMIC_OBSERVED')
 M0_PREFIX_OBS = 'AIV_DISPATCH_M0_PREFIX_OBSERVED'
+M0_PREFIX_HEAD_SPANS = ('AIV_DISPATCH_M0_JETTY_INIT', 'AIV_DISPATCH_M0_PEER_OFFSETS_WAIT')
+M0_PREFIX_HEAD_POINTS = ('AIV_DISPATCH_M0_PREFIX_FIRST_ATTEMPT', 'AIV_DISPATCH_M0_PREFIX_FLAG_OBSERVED',
+                         'AIV_DISPATCH_M0_OWN_METADATA_COMPLETE')
 M0_DMA_SUBMIT = 'AIV_DISPATCH_M0_DMA_SUBMIT'
 M0_METADATA_SIMT = 'AIV_METADATA_M0_SIMT'
 M0_SIMT_FIELDS = ('simt_start_cycle', 'simt_prep_done_cycle', 'simt_count_issued_cycle',
@@ -51,6 +54,7 @@ DYNAMIC_ITER_PER_CORE = (len(DYNAMIC_NAMES) + 15) // 16 * 16
 N_TIMING_COUNTER = N_CORE_COUNT * COUNTERS_PER_CORE
 M0_DISPATCH_PROBE_ENABLE = N_TIMING_COUNTER + len(DYNAMIC_NAMES) + 2
 M0_DISPATCH_HEAD_OFFSET = len(DYNAMIC_NAMES) + 3
+M0_PREFIX_HEAD_OFFSET = M0_DISPATCH_HEAD_OFFSET
 N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
 MAX_TAGGED_ITER = 256
 TAG_FAMILIES_V4 = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
@@ -72,6 +76,7 @@ WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
 WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
 WORK_TRACK.update(dict.fromkeys(M0_DISPATCH_OBS, 2))
 WORK_TRACK.update({M0_PREFIX_OBS: 2, M0_DMA_SUBMIT: 2})
+WORK_TRACK.update(dict.fromkeys((*M0_PREFIX_HEAD_SPANS, *M0_PREFIX_HEAD_POINTS), 2))
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -84,7 +89,7 @@ def allocate_timer(device):
 
 
 def category(family):
-    if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT):
+    if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT, *M0_PREFIX_HEAD_POINTS):
         return 'diagnostic_observation'
     if family == M0_DMA_SUBMIT:
         return 'issue'
@@ -128,7 +133,7 @@ def _work_tag(raw, core, family, index, base, protocol):
 def _decode(raw, rank):
     if len(raw) == TOTAL_BUFFER_SIZE:
         protocol = int(raw[VERSION_OFFSET])
-        if protocol not in (10, 11, TIMER_PROTOCOL_VERSION):
+        if protocol not in (10, 11, 12, TIMER_PROTOCOL_VERSION):
             raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     else:
         protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8}.get(len(raw))
@@ -226,6 +231,25 @@ def _decode(raw, rank):
                 events.append((rank, core, 'AIV1', M0_PREFIX_OBS, -1, prefix, prefix, 0, None, {'m_block': 0}))
                 issue = dict(m_block=0, src_rank=peer_slot >> 32, src_slot=peer_slot & 0xffffffff)
                 events.append((rank, core, 'AIV1', M0_DMA_SUBMIT, -1, begin, end, 0, None, issue))
+                if protocol >= 13:
+                    # The AIV1 writes these entries in the associated AIC lane's reserved count slots.
+                    init = count_base - 2 * DYNAMIC_ITER_PER_CORE + M0_PREFIX_HEAD_OFFSET
+                    jetty_begin, jetty_end, offsets_wait, offsets_ready, attempt, expert_flag, own_meta = (
+                        int(raw[init + i]) for i in range(7)
+                    )
+                    if any((jetty_begin, jetty_end, offsets_wait, offsets_ready, attempt, expert_flag, own_meta)):
+                        if (not first <= offsets_wait <= offsets_ready <= attempt <= prefix
+                                or (jetty_begin or jetty_end) and not first <= jetty_begin <= jetty_end <= offsets_wait
+                                or expert_flag and not attempt <= expert_flag <= prefix
+                                or own_meta and not offsets_ready <= own_meta <= prefix):
+                            raise ValueError(f'rank {rank} core {core}: invalid M0 prefix observations')
+                        for family, (start, end) in zip(M0_PREFIX_HEAD_SPANS,
+                                                        ((jetty_begin, jetty_end), (offsets_wait, offsets_ready))):
+                            if start:
+                                events.append((rank, core, 'AIV1', family, -1, start, end, 0, None, {'m_block': 0}))
+                        for family, cycle in zip(M0_PREFIX_HEAD_POINTS, (attempt, expert_flag, own_meta)):
+                            if cycle:
+                                events.append((rank, core, 'AIV1', family, -1, cycle, cycle, 0, None, {'m_block': 0}))
         if passive_head and lane == 1:
             start = count_base + len(DYNAMIC_NAMES)
             simt = [int(raw[start + i]) for i in range(len(M0_SIMT_FIELDS))]
@@ -348,7 +372,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT):
+            if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT, *M0_PREFIX_HEAD_POINTS):
                 event.update(ph='i', s='t')
             elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。

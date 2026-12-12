@@ -29,7 +29,9 @@ struct ExpertCursor {
 
     // Advance the expert cursor and balance its M fracs between M-blocks
     // Return valid rows and optionally write the expert-relative M start
-    __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr, bool check_metadata = false) {
+    template <bool kPrefixProbe = false>
+    __aicore__ uint32_t advance_to(__gm__ uint8_t* buffer, uint32_t pool_block_idx, uint32_t* expert_m_begin = nullptr,
+                                   bool check_metadata = false, int64_t* prefix_flag_observed = nullptr) {
         constexpr auto& kConfig = kWorkspace.config;
         constexpr uint32_t kNumLocalExperts = kConfig.num_experts / kConfig.num_ranks;
         if constexpr (kConfig.pod_union_sync == layout::PodUnionSync::kV5) {
@@ -42,8 +44,12 @@ struct ExpertCursor {
             // Zero means pending when checking metadata; real M-blocks always have valid rows.
             if (check_metadata and (next_expert >= kNumLocalExperts or asc_load_dev(kWorkspace.progress.metadata_ready.get_ptr(buffer, next_expert % kNumAICores)) == 0))
                 return 0;
-            if (check_metadata)
+            if (check_metadata) {
+                if constexpr (kPrefixProbe)
+                    if (prefix_flag_observed != nullptr and next_expert == 0)
+                        *prefix_flag_observed = static_cast<int64_t>(asc_get_system_cycle());
                 asc_sync_data_barrier(DSB_DDR);
+            }
             expert_visit = next_visit;
             local_expert_idx = next_expert;
             const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);

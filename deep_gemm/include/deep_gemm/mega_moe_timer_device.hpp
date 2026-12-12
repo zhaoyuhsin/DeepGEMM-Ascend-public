@@ -6,6 +6,12 @@
 namespace deep_gemm::mega_moe {
 using namespace AscendTimer;
 
+struct M0PrefixHead {
+    int64_t jetty_begin = 0, jetty_end = 0;
+    int64_t offsets_wait = 0, offsets_ready = 0;
+    int64_t first_attempt = 0, expert_flag = 0, own_metadata_complete = 0;
+};
+
 template <bool Enabled>
 class PipelineTimer {
     __gm__ int64_t* data_;
@@ -66,6 +72,17 @@ public:
         asc_store_dev(ptr + 1, begin);
         asc_store_dev(ptr + 2, end);
         asc_store_dev(ptr + 3, (static_cast<int64_t>(peer) << 32) | slot);
+    }
+    __aicore__ void observe_m0_prefix_head(const M0PrefixHead& head) {
+        // AIV1 uses only reserved slots; AIC writes its regular counters in the same stride.
+        auto ptr = data_ + N_TIMING_COUNTER + (lane_ - 2) * DYNAMIC_ITER_PER_CORE + M0_PREFIX_HEAD_OFFSET;
+        asc_store_dev(ptr, head.jetty_begin);
+        asc_store_dev(ptr + 1, head.jetty_end);
+        asc_store_dev(ptr + 2, head.offsets_wait);
+        asc_store_dev(ptr + 3, head.offsets_ready);
+        asc_store_dev(ptr + 4, head.first_attempt);
+        asc_store_dev(ptr + 5, head.expert_flag);
+        asc_store_dev(ptr + 6, head.own_metadata_complete);
     }
     __aicore__ void observe_m0_dispatch(int64_t payload, int64_t atomic) {
         m0_payload_ = payload;

@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v12 adds passive M0 dispatch and metadata observations in reserved count slots.
-constexpr int TIMER_PROTOCOL_VERSION = 12;
+// v13 adds AIV1 startup and prefix observations in the associated AIC lane's reserved count slots.
+constexpr int TIMER_PROTOCOL_VERSION = 13;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -52,8 +52,11 @@ constexpr int M0_DISPATCH_PROBE_ENABLE = N_TIMING_COUNTER + M0_DISPATCH_OBS_OFFS
 constexpr int M0_DISPATCH_HEAD_OFFSET = M0_DISPATCH_OBS_OFFSET + 3;
 constexpr int M0_DISPATCH_HEAD_COUNT = 4;
 constexpr int M0_METADATA_SIMT_COUNT = 8;
+constexpr int M0_PREFIX_HEAD_OFFSET = M0_DISPATCH_HEAD_OFFSET;
+constexpr int M0_PREFIX_HEAD_COUNT = 7;
 static_assert(M0_DISPATCH_HEAD_OFFSET + M0_DISPATCH_HEAD_COUNT <= DYNAMIC_ITER_PER_CORE);
 static_assert(M0_DISPATCH_OBS_OFFSET + M0_METADATA_SIMT_COUNT <= DYNAMIC_ITER_PER_CORE);
+static_assert(M0_PREFIX_HEAD_OFFSET + M0_PREFIX_HEAD_COUNT <= DYNAMIC_ITER_PER_CORE);
 constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;

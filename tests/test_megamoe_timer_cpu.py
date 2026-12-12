@@ -394,6 +394,35 @@ class TimerTests(unittest.TestCase):
             event = next(row for row in events if row[3] == timer.M0_METADATA_SIMT)
             self.assertEqual([event[9][key] for key in timer.M0_SIMT_FIELDS], times)
 
+    def test_v13_prefix_bootstrap_keeps_native_lookup_paths_distinct(self):
+        raw = Raw()
+        raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 2
+        aiv1_head = timer.N_TIMING_COUNTER + 5 * timer.DYNAMIC_ITER_PER_CORE + timer.M0_DISPATCH_HEAD_OFFSET
+        raw.data.update({aiv1_head + i: value for i, value in enumerate((2100, 2500, 2600, 7 << 32))})
+        aic_reserved = timer.N_TIMING_COUNTER + 3 * timer.DYNAMIC_ITER_PER_CORE + timer.M0_PREFIX_HEAD_OFFSET
+        raw.data.update({aic_reserved + i: value for i, value in enumerate((1100, 1400, 1410, 1415, 1500, 2000, 0))})
+
+        def prefix_events():
+            families = (*timer.M0_PREFIX_HEAD_SPANS, *timer.M0_PREFIX_HEAD_POINTS)
+            found = {row[3]: row for row in timer.decode(raw) if row[3] in families}
+            self.assertTrue(all(row[1:3] == (1, 'AIV1') and row[7] == 0 for row in found.values()))
+            return found
+
+        events = prefix_events()
+        self.assertEqual(events[timer.M0_PREFIX_HEAD_SPANS[0]][5:7], (1100, 1400))
+        self.assertEqual(events[timer.M0_PREFIX_HEAD_SPANS[1]][5:7], (1410, 1415))
+        self.assertEqual(events[timer.M0_PREFIX_HEAD_POINTS[0]][5], 1500)
+        self.assertEqual(events[timer.M0_PREFIX_HEAD_POINTS[1]][5], 2000)
+        self.assertNotIn(timer.M0_PREFIX_HEAD_POINTS[2], events)
+        raw.data[aic_reserved + 5], raw.data[aic_reserved + 6] = 0, 1490
+        events = prefix_events()
+        self.assertNotIn(timer.M0_PREFIX_HEAD_POINTS[1], events)
+        self.assertEqual(events[timer.M0_PREFIX_HEAD_POINTS[2]][5], 1490)
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 12
+        self.assertFalse(prefix_events())
+        self.assertTrue(any(row[3] == timer.M0_PREFIX_OBS for row in timer.decode(raw)))
+
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()
         raw.data[timer.VERSION_OFFSET] = 2
