@@ -213,7 +213,7 @@ def verify(args, output):
                 with (directory / f'rank{rank:04d}_timer.json').open() as f:
                     trace = json.load(f)
                 metadata = trace['metadata']
-                if metadata['timer_protocol'] not in (4, 8, 10, 11):
+                if metadata['timer_protocol'] not in (4, 8, 10, 11, 12):
                     raise RuntimeError(f'Unexpected timer protocol {metadata["timer_protocol"]}: {directory}, rank {rank}')
                 alignment = metadata.get('clock_alignment')
                 if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):

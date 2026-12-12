@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v10 observes native producer publications, consumer readiness and URMA checkpoints.
-constexpr int TIMER_PROTOCOL_VERSION = 11;
+// v12 adds passive M0 dispatch and metadata observations in reserved count slots.
+constexpr int TIMER_PROTOCOL_VERSION = 12;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -49,7 +49,11 @@ constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
 // 两个 M0 观察周期放在计数区的保留槽，复用原有 workspace 大小。
 constexpr int M0_DISPATCH_OBS_OFFSET = DYNAMIC_TYPE_COUNT_ENUM;
 constexpr int M0_DISPATCH_PROBE_ENABLE = N_TIMING_COUNTER + M0_DISPATCH_OBS_OFFSET + 2;
-static_assert(M0_DISPATCH_OBS_OFFSET + 3 <= DYNAMIC_ITER_PER_CORE);
+constexpr int M0_DISPATCH_HEAD_OFFSET = M0_DISPATCH_OBS_OFFSET + 3;
+constexpr int M0_DISPATCH_HEAD_COUNT = 4;
+constexpr int M0_METADATA_SIMT_COUNT = 8;
+static_assert(M0_DISPATCH_HEAD_OFFSET + M0_DISPATCH_HEAD_COUNT <= DYNAMIC_ITER_PER_CORE);
+static_assert(M0_DISPATCH_OBS_OFFSET + M0_METADATA_SIMT_COUNT <= DYNAMIC_ITER_PER_CORE);
 constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;

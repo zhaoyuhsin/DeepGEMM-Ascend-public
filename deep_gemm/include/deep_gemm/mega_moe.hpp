@@ -1452,6 +1452,10 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     const auto routed_m_block_count_ptr = kWorkspace.routed_m_block_count.get_ptr(buffer);
 
     wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+    uint32_t dispatch_probe_mode = 0;
+    if constexpr (kTimer and kLowLatency)
+        if (num_tokens == 32)
+            dispatch_probe_mode = timer.m0_dispatch_probe_mode();
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
         const auto progress = kWorkspace.progress.blocks.get_ptr(buffer, kConfig.get_progress_idx(stage, slot_idx, core_idx % layout::kNumProgressShards, kWorkspace.num_max_progress_blocks));
         // FIX has retired; only the other stages need to follow MTE3 stores.
@@ -1502,6 +1506,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
+        const bool observe_head = (dispatch_probe_mode & 2) != 0 and pull.pool_block_idx == 0;
+        int64_t prefix_observed = 0, dma_begin = 0, dma_end = 0;
+        uint32_t dma_peer = 0, dma_slot = 0;
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
@@ -1514,6 +1521,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             pull.valid_m = pull.expert.advance_to(buffer, pull.pool_block_idx, &expert_m_begin, not metadata_ready);
             if (pull.valid_m == 0)
                 return;
+            if (observe_head)
+                prefix_observed = static_cast<int64_t>(asc_get_system_cycle());
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
                 for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
@@ -1633,6 +1642,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 dispatch_rows += rows;
                 dispatch_pairs += rows == 2;
             }
+            if (observe_head and dma_begin == 0)
+                dma_begin = static_cast<int64_t>(asc_get_system_cycle());
             copy_gm_to_ub(ub_pull_token[stage_idx],
                           kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
                           rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
@@ -1641,6 +1652,11 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                           kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
                           rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
                           kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            if (observe_head and dma_begin != 0 and dma_end == 0) {
+                dma_end = static_cast<int64_t>(asc_get_system_cycle());
+                dma_peer = src_rank_idx;
+                dma_slot = src_slot_idx;
+            }
             // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
             notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
 
@@ -1671,7 +1687,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
                 bool observe_m0 = false;
                 if constexpr (kTimer) {
-                    observe_m0 = num_tokens == 32 and pull.pool_block_idx == 0 and timer.m0_dispatch_probe_enabled();
+                    observe_m0 = (dispatch_probe_mode & 1) != 0 and pull.pool_block_idx == 0;
                     if (observe_m0)
                         notify<PIPE_MTE3, PIPE_S>(kDispatchM0PayloadDone);
                 }
@@ -1689,6 +1705,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                         const auto atomic = static_cast<int64_t>(asc_get_system_cycle());
                         timer.observe_m0_dispatch(payload, atomic);
                     }
+                    if (observe_head and dma_end != 0)
+                        timer.observe_m0_dispatch_head(prefix_observed, dma_begin, dma_end, dma_peer, dma_slot);
                 }
             }
             if constexpr (kTimer) {
@@ -2303,12 +2321,16 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     alignas(32) __ubuf__ int64_t ub_offsets[kNumRanks];
     if (subblock_idx == 0) {
         timer.start(AIV_METADATA);
+        __gm__ int64_t* meta_probe = nullptr;
+        if constexpr (kTimer and kLowLatency and kNumExperts / kNumRanks == 6)
+            if (num_tokens == 32 and core_idx == 0 and (timer.m0_dispatch_probe_mode() & 2) != 0)
+                meta_probe = timer.m0_metadata_slots();
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency>>(
+        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish

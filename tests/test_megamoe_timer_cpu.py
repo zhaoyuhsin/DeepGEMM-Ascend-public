@@ -342,7 +342,7 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(version, 8)
         self.assertEqual(next(e for e in events if e[3] == 'AIV_COMBINE_BLOCK')[9]['completion'], 'CQ+MTE3')
 
-    def test_m0_dispatch_observations_use_only_v11_aiv1_reserved_slots(self):
+    def test_m0_dispatch_observations_remain_compatible_with_v11(self):
         raw = Raw()
         obs_base = timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + len(timer.DYNAMIC_NAMES)
         raw.data[obs_base], raw.data[obs_base + 1] = 2200, 2350
@@ -350,8 +350,35 @@ class TimerTests(unittest.TestCase):
         self.assertEqual([(row[1], row[3], row[5], row[7]) for row in events],
                          [(0, timer.M0_DISPATCH_OBS[0], 2200, 0), (0, timer.M0_DISPATCH_OBS[1], 2350, 0)])
         for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 11
+        self.assertEqual([row for row in timer.decode(raw) if row[3] in timer.M0_DISPATCH_OBS], events)
+        for lane in range(timer.N_CORE_COUNT):
             raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 10
         self.assertFalse(any(row[3] in timer.M0_DISPATCH_OBS for row in timer.decode(raw)))
+
+    def test_m0_passive_head_export_keeps_simt_and_scalar_clocks_separate(self):
+        raw = Raw()
+        raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 2
+        scalar_meta = timer.COUNTERS_PER_CORE + 2 * timer.FIXED_NAMES.index('AIV_METADATA')
+        raw.data[scalar_meta], raw.data[scalar_meta + 1] = 1100, 2300
+        simt_base = timer.N_TIMING_COUNTER + timer.DYNAMIC_ITER_PER_CORE + len(timer.DYNAMIC_NAMES)
+        simt = [20_000 + i * 55 for i in range(len(timer.M0_SIMT_FIELDS))]
+        raw.data.update({simt_base + i: value for i, value in enumerate(simt)})
+        aiv1_head = timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + timer.M0_DISPATCH_HEAD_OFFSET
+        raw.data.update({aiv1_head + i: value for i, value in enumerate((2100, 2500, 2600, (7 << 32) | 1))})
+        raw.event(2, 'AIV_DISPATCH_WAIT', 2200, 2400)
+        with TemporaryDirectory() as path:
+            timer.export_trace(raw, path)
+            exported = json.loads((Path(path) / 'rank0000_timer.json').read_text())
+            events = {e['name']: e for e in exported['traceEvents']}
+            self.assertEqual(events[timer.M0_METADATA_SIMT]['ts'], 1.3)
+            self.assertEqual(events[timer.M0_METADATA_SIMT]['args']['simt_start_cycle'], 20_000)
+            self.assertEqual(events[timer.M0_DMA_SUBMIT]['args']['src_rank'], 7)
+            self.assertEqual(events[timer.M0_DMA_SUBMIT]['dur'], 0.1)
+            self.assertIn('AIV_DISPATCH_WAIT_0', events)
+        raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 0
+        self.assertFalse(any(row[3] in (timer.M0_PREFIX_OBS, timer.M0_DMA_SUBMIT, timer.M0_METADATA_SIMT)
+                             for row in timer.decode(raw)))
 
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()

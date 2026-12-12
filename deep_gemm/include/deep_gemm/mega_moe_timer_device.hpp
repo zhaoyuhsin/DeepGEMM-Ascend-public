@@ -53,8 +53,19 @@ public:
         asc_store_dev(data_ + OBS_TAG_BASE + ((lane_ / 3) * 3 + family) * MAX_DYNAMIC_ITER + index,
                       ((static_cast<int64_t>(block) + 1) << 1) | static_cast<int64_t>(shared));
     }
-    __aicore__ bool m0_dispatch_probe_enabled() const {
-        return data_ != nullptr and asc_load_dev(data_ + M0_DISPATCH_PROBE_ENABLE) == 1;
+    __aicore__ uint32_t m0_dispatch_probe_mode() const {
+        return data_ == nullptr ? 0 : static_cast<uint32_t>(asc_load_dev(data_ + M0_DISPATCH_PROBE_ENABLE));
+    }
+    __aicore__ bool m0_dispatch_probe_enabled() const { return (m0_dispatch_probe_mode() & 1) != 0; }
+    __aicore__ __gm__ int64_t* m0_metadata_slots() const {
+        return data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + M0_DISPATCH_OBS_OFFSET;
+    }
+    __aicore__ void observe_m0_dispatch_head(int64_t prefix, int64_t begin, int64_t end, uint32_t peer, uint32_t slot) {
+        auto ptr = data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + M0_DISPATCH_HEAD_OFFSET;
+        asc_store_dev(ptr, prefix);
+        asc_store_dev(ptr + 1, begin);
+        asc_store_dev(ptr + 2, end);
+        asc_store_dev(ptr + 3, (static_cast<int64_t>(peer) << 32) | slot);
     }
     __aicore__ void observe_m0_dispatch(int64_t payload, int64_t atomic) {
         m0_payload_ = payload;

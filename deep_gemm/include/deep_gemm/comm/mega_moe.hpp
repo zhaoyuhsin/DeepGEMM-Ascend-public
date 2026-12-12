@@ -144,16 +144,23 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency>
+template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
-                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
+                     __gm__ int64_t* metadata_probe) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
     const uint32_t thread_idx = threadIdx.x;
+    // SIMT clock64 is independent from the Scalar system clock in the outer trace.
+    const bool observe = kTimer and kLowLatency and kNumExpertsPerRank == 6 and metadata_probe != nullptr and thread_idx == 0;
+    int64_t simt_start = 0, prep_done = 0, count_issued = 0, route_issued = 0;
+    int64_t count_poll_started = 0, counts_seen = 0, prefix_issued = 0;
+    if (observe)
+        simt_start = clock64();
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
     if constexpr (kLowLatency) {
@@ -214,6 +221,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Retire each core's staging; core 0 also retires all route initialization
         asc_threadfence();
         asc_syncthreads();
+        if (observe)
+            prep_done = clock64();
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
@@ -225,6 +234,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
                     meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
                     layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
+                if (observe and expert_idx == 0)
+                    count_issued = clock64();
             }
         };
         if constexpr (kLowLatency)
@@ -255,6 +266,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                         kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
                 asc_stcg(dst_meta_ptr,
                     (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                if (observe and expert_idx == 0 and slot_idx == 0)
+                    route_issued = clock64();
             }
         }
         if constexpr (not kLowLatency) {
@@ -273,6 +286,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto src_m_end_ptr = kWorkspace.expert_src_m_end.get_ptr(buffer, local_expert_idx * kConfig.src_m_end_gm_stride);
         uint32_t carry = 0, num_src_ranks = 0;
         uint32_t first_group_tokens = 0, first_group_src_ranks = 0;
+        if (observe)
+            count_poll_started = clock64();
         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
@@ -288,6 +303,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             const uint32_t nonempty = prefix != 0;
             num_src_ranks += asc_reduce_add(nonempty);
+            // The existing warp reduction observes the last wave's count loads and count clears.
+            if (observe and src_rank_begin + kNumThreadsPerWarp >= kConfig.num_ranks)
+                counts_seen = clock64();
             if constexpr ((kConfig.pod_union_phases or kConfig.pod_union_fixed_m) and kConfig.get_pod_union_group_ranks() < kNumThreadsPerWarp) {
                 // EP32 的组边界在 warp 中间，独立计数前半 warp 的非空来源。
                 first_group_src_ranks = asc_reduce_add(thread_idx < kConfig.get_pod_union_group_ranks() ? nonempty : 0u);
@@ -343,6 +361,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 asc_threadfence();
             }
             asc_stcg(kWorkspace.progress.metadata_ready.get_ptr(buffer, core_idx), layout::kMetadataPrefixesReady);
+            if (observe)
+                prefix_issued = clock64();
             asc_atomic_add(kWorkspace.routed_m_block_count.get_ptr(buffer), layout::kCountArrivalBit + num_contributed_m_blocks);
         }
     }
@@ -351,6 +371,18 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         uint32_t packed_count;
         DG_SIMT_WAIT_UNTIL(((packed_count = *routed_m_block_count_ptr) & ~layout::kCountValueMask) == min(kNumExpertsPerRank, kNumAICores) * layout::kCountArrivalBit,
             __asc_simt_vf::printf("MegaMoE metadata count timeout: rank=%u core=%u packed_count=0x%x\n", rank_idx, core_idx, packed_count));
+        // Publish diagnostic clocks after the native metadata flags are issued.
+        if (observe) {
+            const int64_t simt_end = clock64();
+            metadata_probe[0] = simt_start;
+            metadata_probe[1] = prep_done;
+            metadata_probe[2] = count_issued;
+            metadata_probe[3] = route_issued;
+            metadata_probe[4] = count_poll_started;
+            metadata_probe[5] = counts_seen;
+            metadata_probe[6] = prefix_issued;
+            metadata_probe[7] = simt_end;
+        }
     }
 
     // Large-batch early reduction needs each route's producer block; low-latency mode waits on the final prefix.

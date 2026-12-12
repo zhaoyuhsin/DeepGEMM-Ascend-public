@@ -10,7 +10,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 11
+TIMER_PROTOCOL_VERSION = 12
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -31,6 +31,12 @@ DYNAMIC_NAMES = DYNAMIC_NAMES_V8 + ['AIV_COMBINE_URMA_SEND', 'AIV_COMBINE_CQE_WA
                                     'AIV_COMBINE_MTE_PREFIX', 'AIV_COMBINE_MTE_DRAIN']
 OBS_FAMILIES = ('AIC_GMM1_WAIT', 'AIC_GMM2_WAIT', 'AIV_COMBINE_MTE_PREFIX')
 M0_DISPATCH_OBS = ('AIV_DISPATCH_M0_PAYLOAD_OBSERVED', 'AIV_DISPATCH_M0_ATOMIC_OBSERVED')
+M0_PREFIX_OBS = 'AIV_DISPATCH_M0_PREFIX_OBSERVED'
+M0_DMA_SUBMIT = 'AIV_DISPATCH_M0_DMA_SUBMIT'
+M0_METADATA_SIMT = 'AIV_METADATA_M0_SIMT'
+M0_SIMT_FIELDS = ('simt_start_cycle', 'simt_prep_done_cycle', 'simt_count_issued_cycle',
+                  'simt_route_issued_cycle', 'simt_count_poll_start_cycle', 'simt_counts_seen_cycle',
+                  'simt_prefix_issued_cycle', 'simt_end_cycle')
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 
@@ -44,6 +50,7 @@ V8_COUNTERS_PER_CORE = _counter_stride(DYNAMIC_NAMES_V8)
 DYNAMIC_ITER_PER_CORE = (len(DYNAMIC_NAMES) + 15) // 16 * 16
 N_TIMING_COUNTER = N_CORE_COUNT * COUNTERS_PER_CORE
 M0_DISPATCH_PROBE_ENABLE = N_TIMING_COUNTER + len(DYNAMIC_NAMES) + 2
+M0_DISPATCH_HEAD_OFFSET = len(DYNAMIC_NAMES) + 3
 N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
 MAX_TAGGED_ITER = 256
 TAG_FAMILIES_V4 = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
@@ -64,6 +71,7 @@ TRACKS = ('AIC_0', 'AIV_0', 'AIV_1_Dispatch', 'AIV_1_SwiGLU', 'AIV_1_Combine')
 WORK_TRACK = dict(zip(WORK_FAMILIES, (2, 3, 3, 4)))
 WORK_TRACK.update(AIV_COMBINE_URMA_SEND=4, AIV_COMBINE_CQE_WAIT=5)
 WORK_TRACK.update(dict.fromkeys(M0_DISPATCH_OBS, 2))
+WORK_TRACK.update({M0_PREFIX_OBS: 2, M0_DMA_SUBMIT: 2})
 AIV0_ONLY = {'AIV_METADATA', 'AIV_GMM1_PROLOGUE_ISSUE', 'AIV_GMM2_PROLOGUE_ISSUE'}
 AIV_BOTH = {'AIV_REDUCE_ISSUE', 'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL'}
 ENVELOPES = {'KERNEL_TIMING', 'AIV1_SCHED_POLL', 'AIV_FINAL_REDUCE_POLL'}
@@ -76,8 +84,10 @@ def allocate_timer(device):
 
 
 def category(family):
-    if family in M0_DISPATCH_OBS:
+    if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT):
         return 'diagnostic_observation'
+    if family == M0_DMA_SUBMIT:
+        return 'issue'
     if family in WORK_FAMILIES:
         return 'completion'
     if family == 'AIV_COMBINE_MTE_PREFIX':
@@ -118,7 +128,7 @@ def _work_tag(raw, core, family, index, base, protocol):
 def _decode(raw, rank):
     if len(raw) == TOTAL_BUFFER_SIZE:
         protocol = int(raw[VERSION_OFFSET])
-        if protocol not in (10, TIMER_PROTOCOL_VERSION):
+        if protocol not in (10, 11, TIMER_PROTOCOL_VERSION):
             raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     else:
         protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8}.get(len(raw))
@@ -129,6 +139,7 @@ def _decode(raw, rank):
     counters_end = stride * N_CORE_COUNT
     count_end = counters_end + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
     tags = TAG_FAMILIES_V4 if protocol == 4 else TAG_FAMILIES
+    passive_head = protocol >= 12 and (int(raw[M0_DISPATCH_PROBE_ENABLE]) & 2) != 0
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
@@ -198,7 +209,7 @@ def _decode(raw, rank):
             offset = len(FIXED_NAMES) + event_type * MAX_DYNAMIC_ITER
             for index in range(count):
                 record(family, index, offset + index)
-        if protocol == TIMER_PROTOCOL_VERSION and lane_idx == 2:
+        if protocol >= 11 and lane_idx == 2:
             obs_base = count_base + len(DYNAMIC_NAMES)
             payload, atomic = int(raw[obs_base]), int(raw[obs_base + 1])
             if payload or atomic:
@@ -206,6 +217,28 @@ def _decode(raw, rank):
                     raise ValueError(f'rank {rank} core {core}: invalid M0 observations {payload}, {atomic}')
                 for family, cycle in zip(M0_DISPATCH_OBS, (payload, atomic)):
                     events.append((rank, core, 'AIV1', family, -1, cycle, cycle, 0, None, {'m_block': 0}))
+        if passive_head and lane_idx == 2:
+            head = count_base + M0_DISPATCH_HEAD_OFFSET
+            prefix, begin, end, peer_slot = (int(raw[head + i]) for i in range(4))
+            if prefix or begin or end:
+                if not first <= prefix <= begin <= end <= last or peer_slot < 0:
+                    raise ValueError(f'rank {rank} core {core}: invalid M0 issue observations')
+                events.append((rank, core, 'AIV1', M0_PREFIX_OBS, -1, prefix, prefix, 0, None, {'m_block': 0}))
+                issue = dict(m_block=0, src_rank=peer_slot >> 32, src_slot=peer_slot & 0xffffffff)
+                events.append((rank, core, 'AIV1', M0_DMA_SUBMIT, -1, begin, end, 0, None, issue))
+        if passive_head and lane == 1:
+            start = count_base + len(DYNAMIC_NAMES)
+            simt = [int(raw[start + i]) for i in range(len(M0_SIMT_FIELDS))]
+            if any(simt):
+                nonzero = [value for value in simt if value != 0]
+                if min(nonzero) <= 0 or nonzero != sorted(nonzero) or not simt[0] or not simt[-1]:
+                    raise ValueError(f'rank {rank}: invalid SIMT metadata checkpoints {simt}')
+                # The JSON marker uses the enclosing Scalar end. The checkpoint clocks stay in args.
+                mark = int(raw[base + FIXED_NAMES.index('AIV_METADATA') * 2 + 1])
+                if not first <= mark <= last:
+                    raise ValueError(f'rank {rank}: absent enclosing AIV_METADATA event')
+                args = {key: value for key, value in zip(M0_SIMT_FIELDS, simt) if value}
+                events.append((rank, core, 'AIV0', M0_METADATA_SIMT, -1, mark, mark, 0, None, args))
     if protocol >= 10:
         _resolve_publications(events)
     return protocol, events
@@ -268,6 +301,7 @@ def _track(lane, family):
 def export_trace(raw, directory, rank=0, clock_alignment=None):
     """Write a lossless cycle CSV and compact Chrome/Perfetto JSON for one rank."""
     protocol, events = _decode(raw, rank)
+    probe_mode = int(raw[M0_DISPATCH_PROBE_ENABLE]) if protocol >= 12 else None
     offset = clock_alignment['offset_cycles'] if clock_alignment else 0
     origin = clock_alignment['reference_cycle'] if clock_alignment else min(event[5] for event in events)
     tracks = (*TRACKS, 'AIV_1_Combine_CQE') if protocol >= 10 else TRACKS
@@ -279,6 +313,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
         details = ('m_block', 'n_block', 'pass_id', 'rows', 'dispatch_pairs', 'completion')
         if protocol >= 10:
             details += ('producer_end_cycle', 'shared', 'block_end')
+        if protocol >= 12:
+            details += ('src_rank', 'src_slot', *M0_SIMT_FIELDS)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:
@@ -298,6 +334,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
         visible = 0
         for _, core, lane, family, index, start, end, tile, rows, details in events:
             track = _track(lane, family)
+            if probe_mode and probe_mode & 2 and family == 'AIV_DISPATCH_WAIT' and tile == 0:
+                track = 2
             if track is None:
                 continue
             name = family if index < 0 else f'{family}_{index}'
@@ -305,7 +343,7 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             duration = (end - start) / CYCLES_PER_US
             event = dict(ph='X', name=name, cat=category(family), pid=rank, tid=tid,
                          ts=(start + offset - origin) / CYCLES_PER_US)
-            if family in M0_DISPATCH_OBS:
+            if family in (*M0_DISPATCH_OBS, M0_PREFIX_OBS, M0_METADATA_SIMT):
                 event.update(ph='i', s='t')
             elif family in ENVELOPES:
                 # 包络与实际工作重叠，用同轨标记保留区间，避免查看器再堆一层泳道。
@@ -329,6 +367,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
                                        min(event[5] for event in events if event[3] == 'KERNEL_TIMING')) / CYCLES_PER_US,
                        envelopes='Thread markers carry the full interval in args.duration_us',
                        clock='rank0-calibrated' if clock_alignment else 'rank-relative; not synchronized across ranks',
+                       dispatch_probe_mode=probe_mode,
+                       simt_clock='SIMT clock64 raw cycles. Metadata checkpoints are not on the Scalar timeline.' if protocol >= 12 else None,
                        issue='Scalar command issue, not hardware completion',
                        poll='Scalar polling envelopes can include useful work; gaps are not proof of idle hardware',
                        dispatch_sync='producer AIV1 submitted its block progress after payload stores' if protocol >= 10 else
