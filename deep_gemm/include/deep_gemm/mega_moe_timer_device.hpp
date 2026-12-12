@@ -11,6 +11,7 @@ class PipelineTimer {
     __gm__ int64_t* data_;
     uint32_t lane_;
     uint32_t counts_[DYNAMIC_TYPE_COUNT_ENUM]{};
+    int64_t m0_payload_ = 0, m0_atomic_ = 0;
 
     __aicore__ void write(uint32_t slot, bool end) {
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + 2 * slot + end,
@@ -52,6 +53,13 @@ public:
         asc_store_dev(data_ + OBS_TAG_BASE + ((lane_ / 3) * 3 + family) * MAX_DYNAMIC_ITER + index,
                       ((static_cast<int64_t>(block) + 1) << 1) | static_cast<int64_t>(shared));
     }
+    __aicore__ bool m0_dispatch_probe_enabled() const {
+        return data_ != nullptr and asc_load_dev(data_ + M0_DISPATCH_PROBE_ENABLE) == 1;
+    }
+    __aicore__ void observe_m0_dispatch(int64_t payload, int64_t atomic) {
+        m0_payload_ = payload;
+        m0_atomic_ = atomic;
+    }
     // One record per nonempty visit. A mixed M-block may be visited twice.
     __aicore__ void complete(DynamicTimingType type, int64_t start, uint32_t block, uint32_t rows,
                              uint32_t n = 0, uint32_t pass = 0, uint32_t pairs = 0) {
@@ -78,6 +86,11 @@ public:
         for (uint32_t i = 0; i < DYNAMIC_TYPE_COUNT_ENUM; ++i)
             asc_store_dev(data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + i,
                           static_cast<int64_t>(counts_[i]));
+        if (lane_ % 3 == 2) {
+            auto ptr = data_ + N_TIMING_COUNTER + lane_ * DYNAMIC_ITER_PER_CORE + M0_DISPATCH_OBS_OFFSET;
+            asc_store_dev(ptr, m0_payload_);
+            asc_store_dev(ptr + 1, m0_atomic_);
+        }
         // 主机在 kernel/stream 完成后读取；不为 timer 额外 drain。
         asc_store_dev(data_ + lane_ * COUNTERS_PER_CORE + VERSION_OFFSET, int64_t{TIMER_PROTOCOL_VERSION});
     }

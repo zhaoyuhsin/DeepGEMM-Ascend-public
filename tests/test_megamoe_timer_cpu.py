@@ -342,6 +342,17 @@ class TimerTests(unittest.TestCase):
         self.assertEqual(version, 8)
         self.assertEqual(next(e for e in events if e[3] == 'AIV_COMBINE_BLOCK')[9]['completion'], 'CQ+MTE3')
 
+    def test_m0_dispatch_observations_use_only_v11_aiv1_reserved_slots(self):
+        raw = Raw()
+        obs_base = timer.N_TIMING_COUNTER + 2 * timer.DYNAMIC_ITER_PER_CORE + len(timer.DYNAMIC_NAMES)
+        raw.data[obs_base], raw.data[obs_base + 1] = 2200, 2350
+        events = [row for row in timer.decode(raw) if row[3] in timer.M0_DISPATCH_OBS]
+        self.assertEqual([(row[1], row[3], row[5], row[7]) for row in events],
+                         [(0, timer.M0_DISPATCH_OBS[0], 2200, 0), (0, timer.M0_DISPATCH_OBS[1], 2350, 0)])
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 10
+        self.assertFalse(any(row[3] in timer.M0_DISPATCH_OBS for row in timer.decode(raw)))
+
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()
         raw.data[timer.VERSION_OFFSET] = 2

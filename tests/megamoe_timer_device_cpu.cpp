@@ -42,6 +42,10 @@ int main() {
     assert(data[VERSION_OFFSET] == TIMER_PROTOCOL_VERSION);
 
     PipelineTimer<true> sender(data.data(), 2);
+    assert(!null_timer.m0_dispatch_probe_enabled() && !sender.m0_dispatch_probe_enabled());
+    data[M0_DISPATCH_PROBE_ENABLE] = 1;
+    assert(sender.m0_dispatch_probe_enabled());
+    sender.observe_m0_dispatch(100, 200);
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 0);
     sender.complete(AIV_DISPATCH_BLOCK, cycle, 3, 8, 0, 1, 2);
     sender.complete(AIV_SWIGLU_TILE, cycle, 5, 256, 17);
@@ -51,12 +55,20 @@ int main() {
     assert(data[OBS_TAG_BASE + 2 * MAX_DYNAMIC_ITER + 1] == 34);
     sender.flush();
     const auto counts = N_TIMING_COUNTER + 2 * DYNAMIC_ITER_PER_CORE;
+    assert(data[counts + M0_DISPATCH_OBS_OFFSET] == 100);
+    assert(data[counts + M0_DISPATCH_OBS_OFFSET + 1] == 200);
     assert(data[counts + AIV_DISPATCH_BLOCK] == 1 && data[counts + AIV_COMBINE_BLOCK] == 2);
     assert(data[WORK_TAG_BASE] == (3LL | (8LL << 40) | (1LL << 50) | (2LL << 52)));
     assert(data[WORK_TAG_BASE + MAX_DYNAMIC_ITER] == (5LL | (17LL << 24) | (256LL << 40)));
     const auto combine = WORK_TAG_BASE + 3 * MAX_DYNAMIC_ITER;
     assert(data[combine] == (3LL | (4LL << 40) | (1LL << 50)));
     assert(data[combine + 1] == (3LL | (4LL << 40) | (2LL << 50)));
+
+    PipelineTimer<true> next_sender(data.data(), 2);
+    next_sender.flush();
+    assert(data[counts + M0_DISPATCH_OBS_OFFSET] == 0);
+    assert(data[counts + M0_DISPATCH_OBS_OFFSET + 1] == 0);
+    assert(data[M0_DISPATCH_PROBE_ENABLE] == 1);
 
     PipelineTimer<true> second(data.data(), 0);
     for (int i = 0; i <= MAX_DYNAMIC_ITER; ++i)

@@ -2,7 +2,7 @@
 
 namespace AscendTimer {
 // v10 observes native producer publications, consumer readiness and URMA checkpoints.
-constexpr int TIMER_PROTOCOL_VERSION = 10;
+constexpr int TIMER_PROTOCOL_VERSION = 11;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -46,6 +46,10 @@ constexpr int COUNTERS_PER_CORE =
     ((FIXED_TIMING_COUNT + DYNAMIC_TYPE_COUNT_ENUM * MAX_DYNAMIC_ITER) * 2 + 15) / 16 * 16;
 constexpr int N_TIMING_COUNTER = COUNTERS_PER_CORE * N_CORE_COUNT;
 constexpr int DYNAMIC_ITER_PER_CORE = (DYNAMIC_TYPE_COUNT_ENUM + 15) / 16 * 16;
+// 两个 M0 观察周期放在计数区的保留槽，复用原有 workspace 大小。
+constexpr int M0_DISPATCH_OBS_OFFSET = DYNAMIC_TYPE_COUNT_ENUM;
+constexpr int M0_DISPATCH_PROBE_ENABLE = N_TIMING_COUNTER + M0_DISPATCH_OBS_OFFSET + 2;
+static_assert(M0_DISPATCH_OBS_OFFSET + 3 <= DYNAMIC_ITER_PER_CORE);
 constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE;
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;

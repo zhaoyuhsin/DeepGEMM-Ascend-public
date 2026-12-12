@@ -1295,6 +1295,7 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
 
 #if DEEP_GEMM_COMBINE_URMA
 constexpr PipeEvent<PIPE_MTE3, PIPE_S> kCombineWqeDone{7};
+constexpr PipeEvent<PIPE_MTE3, PIPE_S> kDispatchM0PayloadDone{6};
 constexpr uint32_t kCombineWqeRows = 64;
 #endif
 
@@ -1668,10 +1669,27 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
         if (pull.m_idx_in_block >= pull.valid_m) {
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
+                bool observe_m0 = false;
+                if constexpr (kTimer) {
+                    observe_m0 = num_tokens == 32 and pull.pool_block_idx == 0 and timer.m0_dispatch_probe_enabled();
+                    if (observe_m0)
+                        notify<PIPE_MTE3, PIPE_S>(kDispatchM0PayloadDone);
+                }
                 const auto trace = timer.begin(AIV_DISPATCH_SYNC);
                 publish_block_progress(layout::kDispatched, num_shared_m_blocks + pull.pool_block_idx);
                 timer.finish(AIV_DISPATCH_SYNC, trace);
                 timer.annotate(AIV_DISPATCH_SYNC, trace, pull.pool_block_idx);
+                if constexpr (kTimer) {
+                    if (observe_m0) {
+                        // 两个通知都在 MTE3 队列中，先提交原子加再让 Scalar 等，避免在中间串行化。
+                        notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                        wait<PIPE_MTE3, PIPE_S>(kDispatchM0PayloadDone);
+                        const auto payload = static_cast<int64_t>(asc_get_system_cycle());
+                        wait<PIPE_MTE3, PIPE_S>(kCommDone);
+                        const auto atomic = static_cast<int64_t>(asc_get_system_cycle());
+                        timer.observe_m0_dispatch(payload, atomic);
+                    }
+                }
             }
             if constexpr (kTimer) {
                 if (dispatch_rows != 0) {
