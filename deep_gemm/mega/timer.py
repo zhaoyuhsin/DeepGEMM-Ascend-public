@@ -230,14 +230,19 @@ def _decode(raw, rank):
             start = count_base + len(DYNAMIC_NAMES)
             simt = [int(raw[start + i]) for i in range(len(M0_SIMT_FIELDS))]
             if any(simt):
-                nonzero = [value for value in simt if value != 0]
-                if min(nonzero) <= 0 or nonzero != sorted(nonzero) or not simt[0] or not simt[-1]:
+                # clock64 payloads are stored in int64 slots. Validate elapsed
+                # cycles modulo uint64, then unwrap relative to the first sample.
+                first_simt = simt[0]
+                recorded = {key: (value - first_simt) % (1 << 64)
+                            for key, value in zip(M0_SIMT_FIELDS, simt) if value}
+                offsets = list(recorded.values())
+                if not first_simt or not simt[-1] or offsets != sorted(offsets) or offsets[-1] >= (1 << 63):
                     raise ValueError(f'rank {rank}: invalid SIMT metadata checkpoints {simt}')
                 # The JSON marker uses the enclosing Scalar end. The checkpoint clocks stay in args.
                 mark = int(raw[base + FIXED_NAMES.index('AIV_METADATA') * 2 + 1])
                 if not first <= mark <= last:
                     raise ValueError(f'rank {rank}: absent enclosing AIV_METADATA event')
-                args = {key: value for key, value in zip(M0_SIMT_FIELDS, simt) if value}
+                args = {key: first_simt + offset for key, offset in recorded.items()}
                 events.append((rank, core, 'AIV0', M0_METADATA_SIMT, -1, mark, mark, 0, None, args))
     if protocol >= 10:
         _resolve_publications(events)

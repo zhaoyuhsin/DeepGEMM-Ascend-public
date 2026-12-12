@@ -380,6 +380,20 @@ class TimerTests(unittest.TestCase):
         self.assertFalse(any(row[3] in (timer.M0_PREFIX_OBS, timer.M0_DMA_SUBMIT, timer.M0_METADATA_SIMT)
                              for row in timer.decode(raw)))
 
+    def test_simt_head_decodes_negative_clock_values_and_signed_wrap(self):
+        raw = Raw()
+        raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 2
+        scalar_meta = timer.COUNTERS_PER_CORE + 2 * timer.FIXED_NAMES.index('AIV_METADATA')
+        raw.data[scalar_meta], raw.data[scalar_meta + 1] = 1100, 2300
+        simt_base = timer.N_TIMING_COUNTER + timer.DYNAMIC_ITER_PER_CORE + len(timer.DYNAMIC_NAMES)
+        for start in (-162455324211179411, (1 << 63) - 30):
+            times = [start + i * 55 for i in range(len(timer.M0_SIMT_FIELDS))]
+            raw.data.update({simt_base + i: (value + (1 << 63)) % (1 << 64) - (1 << 63)
+                             for i, value in enumerate(times)})
+            _, events = timer._decode(raw, 2)
+            event = next(row for row in events if row[3] == timer.M0_METADATA_SIMT)
+            self.assertEqual([event[9][key] for key in timer.M0_SIMT_FIELDS], times)
+
     def test_wrong_protocol_or_truncated_capture_is_rejected(self):
         raw = Raw()
         raw.data[timer.VERSION_OFFSET] = 2
