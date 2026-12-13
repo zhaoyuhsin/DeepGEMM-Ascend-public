@@ -218,6 +218,26 @@ python3 /path/to/DeepGEMM-Ascend/scripts/run_megamoe_ep64.py --timer 1
 - `--timer 0` 同时从每个 rank 的同一份原始采集执行 `msprof --export=on`，将原生 JSON 归档到主节点的 `msprof_json/caseNNN_bs*_shared1/rankNNNN/`。终端按 BS 显示轮数和最慢 rank 的 P50/P95/P99。`--timer 1` 显示各 BS 已收齐的 rank 数。
 - 每次启动在主节点当前目录按本地时间（月日时分，24 小时制）创建归档。例如 8 月 3 日 06:05 开启打点会生成 `megamoe_ep64_timer1_08030605`，同一分钟再次启动同一模式会生成 `megamoe_ep64_timer1_run2_08030605`。目录内含参数、每节点日志及 `nodeNN/caseNNN_bs*_shared1/rankNNNN_*`。远端节点的副本保存在 checkout 下的 `.megamoe-runs/<本次目录名>/nodeNN`。启动器在收齐并检查全部结果后返回成功。
 
+#### EP64 BS32 细粒度头开销采集
+
+从对应的 PR30 采集分支运行。绿区容器走已部署的启动器，在预约窗口内从主节点执行，替换成实际 checkout 的绝对路径。
+
+```bash
+bash /absolute/path/to/DeepGEMM-Ascend-public/scripts/launch_megamoe_ep64.sh --timer 1 --bs 32
+```
+
+使用 8 节点 × 8 卡、balanced、capacity32、BF16、关闭 RMSNorm、时钟对齐和 V0 URMA Combine。
+这三个采集分支对该命令默认开探针模式 3。预热 10 轮，采 10 轮，每轮导出 64 份 CSV 和 64 份 JSON。
+普通 SSH 启动可以附加 `--head-trace-mode 2` 采不插 MTE3 排空的头开销探针，或用
+`--head-trace-samples 30` 增加样本。模式 3 额外观测 M0 MTE3 payload 和原子计数完成，会扰动时序。
+性能 A/B 使用原始三个性能分支。
+
+`AIV_METADATA_M0_SIMT` 的 args 记录 e0 Count 的 rank 0–31 和 32–63 两波，包括开始轮询、最后成功
+读到 Count 的来源 rank、最后一条本地清槽或补路由与 stats 写的发射点、warp 非空归约、AIV0 lane 0
+提交前缀扫描结果。轮询结束是接收侧观测时刻。SIMT clock64 与 Scalar 系统时钟分别取差值。64B 版还记录
+AIV0 的 prepare、MTE3 发射和接收 VF 调用发射边界。`head_trace_summary.json` 先对同一轮取 64 ranks 中的最大值，再对多轮计算 P50/P95。
+回传这个汇总、`timer_summary.json`、`config.json`、`code_sync.json` 及各 rank 原始 CSV/JSON。
+
 #### 单机 EP8：采集 Flash EP64 算量模拟的设备侧 timer
 
 这个候选基于官方 DS + timer `fc5a2b9`（上游 `fd5d22d`），未带批量反量化与 UB 交错优化。

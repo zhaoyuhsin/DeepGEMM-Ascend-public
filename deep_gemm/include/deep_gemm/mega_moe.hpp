@@ -2347,6 +2347,10 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         if constexpr (kTimer and kLowLatency and kNumExperts / kNumRanks == 6)
             if (num_tokens == 32 and core_idx == 0 and (timer.m0_dispatch_probe_mode() & 2) != 0)
                 meta_probe = timer.m0_metadata_slots();
+        __gm__ int64_t* meta_detail = nullptr;
+        if constexpr (kTimer and kNumRanks == 64)
+            if (meta_probe != nullptr)
+                meta_detail = timer.m0_metadata_detail_slots();
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
@@ -2357,12 +2361,15 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
             constexpr auto kPeersPerCore = kNumRanks / kNumAICores;
             static_assert(kNumRanks % kNumAICores == 0);
             alignas(64) __ubuf__ uint64_t outbox[kPeersPerCore * comm::kPackedInboxWords];
+            const auto prepare_begin = meta_detail != nullptr ? asc_get_system_cycle() : 0;
             asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer, comm::MetadataPhase::kPreparePacked>>(
                 dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-                core_idx, ub_offsets, nullptr, nullptr, outbox);
+                core_idx, ub_offsets, nullptr, nullptr, nullptr, outbox);
             notify<PIPE_V, PIPE_S>(kMetadataDone);
             wait<PIPE_V, PIPE_S>(kMetadataDone);
+            const auto prepare_ready = meta_detail != nullptr ? asc_get_system_cycle() : 0;
             const auto bank = (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1) & 1ull;
+            const auto packet_submit_begin = meta_detail != nullptr ? asc_get_system_cycle() : 0;
             #pragma unroll
             for (uint32_t peer = 0; peer < kPeersPerCore; ++peer) {
                 const auto peer_base = layout::SymBuffer::map(buffer, core_idx * kPeersPerCore + peer, ub_offsets);
@@ -2372,16 +2379,26 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
                     1, comm::kPackedInboxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                     comm::kPackedInboxBytes, comm::kPackedInboxBytes);
             }
+            const auto packet_submit_end = meta_detail != nullptr ? asc_get_system_cycle() : 0;
             constexpr PipeEvent<PIPE_MTE3, PIPE_V> kInboxSent{0};
             notify<PIPE_MTE3, PIPE_V>(kInboxSent);
             wait<PIPE_MTE3, PIPE_V>(kInboxSent);
             asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer, comm::MetadataPhase::kReceivePacked>>(
                 dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-                core_idx, ub_offsets, cumulative_local_expert_recv_stats, nullptr, nullptr);
+                core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe, meta_detail, nullptr);
+            if (meta_detail != nullptr) {
+                // Scalar 的发射边界。MTE3 -> V 事件仍由硬件保证接收侧执行顺序。
+                auto marks = meta_detail + M0_METADATA_PACKET_OFFSET;
+                asc_store_dev(marks + 4, static_cast<int64_t>(asc_get_system_cycle()));
+                asc_store_dev(marks, static_cast<int64_t>(prepare_begin));
+                asc_store_dev(marks + 1, static_cast<int64_t>(prepare_ready));
+                asc_store_dev(marks + 2, static_cast<int64_t>(packet_submit_begin));
+                asc_store_dev(marks + 3, static_cast<int64_t>(packet_submit_end));
+            }
         } else {
             asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
                 dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-                core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe, nullptr);
+                core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe, meta_detail, nullptr);
         }
     }
 

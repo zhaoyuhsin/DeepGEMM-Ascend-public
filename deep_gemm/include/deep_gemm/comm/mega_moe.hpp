@@ -185,7 +185,7 @@ template <const auto& kWorkspace, bool kLowLatency, bool kTimer,
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
-                     __gm__ int64_t* metadata_probe, __ubuf__ uint64_t* outbox) {
+                     __gm__ int64_t* metadata_probe, __gm__ int64_t* metadata_detail, __ubuf__ uint64_t* outbox) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -196,6 +196,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const bool observe = kTimer and kLowLatency and kNumExpertsPerRank == 6 and metadata_probe != nullptr and thread_idx == 0;
     int64_t simt_start = 0, prep_done = 0, count_issued = 0, route_issued = 0;
     int64_t count_poll_started = 0, counts_seen = 0, prefix_issued = 0;
+    const bool observe_waves = kTimer and kConfig.num_ranks == 64 and metadata_detail != nullptr and thread_idx < 32;
+    int64_t wave_poll[2]{}, wave_loaded[2]{}, wave_stored[2]{}, wave_reduced[2]{}, wave_scan[2]{};
     if (observe)
         simt_start = clock64();
 
@@ -348,6 +350,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         if (observe)
             count_poll_started = clock64();
         for (uint32_t src_rank_begin = 0; src_rank_begin < kConfig.num_ranks; src_rank_begin += kNumThreadsPerWarp) {
+            const uint32_t wave = src_rank_begin / kNumThreadsPerWarp;
+            if (observe_waves and thread_idx == 0)
+                wave_poll[wave] = clock64();
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
             if (src_rank_idx < kConfig.num_ranks) {
@@ -357,6 +362,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     DG_SIMT_WAIT_UNTIL(((tagged = asc_ldcg(slot)) & kPackedInboxReady) == kPackedInboxReady,
                         __asc_simt_vf::printf("MegaMoE packed count timeout: core=%u expert=%u source=%u\n",
                                               core_idx, local_expert_idx, src_rank_idx));
+                    if (observe_waves)
+                        wave_loaded[wave] = clock64();
                     const auto payload = decode_packed_metadata(tagged);
                     prefix = static_cast<uint32_t>(payload >> 40);
                     if (prefix != 0) {
@@ -374,13 +381,19 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                             meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
                     DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
                         __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    if (observe_waves)
+                        wave_loaded[wave] = clock64();
                     *recv_count_ptr = 0;
                     prefix &= layout::kCountValueMask;
                 }
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
+            if (observe_waves)
+                wave_stored[wave] = clock64();
             const uint32_t nonempty = prefix != 0;
             num_src_ranks += asc_reduce_add(nonempty);
+            if (observe_waves and thread_idx == 0)
+                wave_reduced[wave] = clock64();
             // The existing warp reduction observes the last wave's count loads and count clears.
             if (observe and src_rank_begin + kNumThreadsPerWarp >= kConfig.num_ranks)
                 counts_seen = clock64();
@@ -407,6 +420,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             if (src_rank_idx < kConfig.num_ranks)
                 src_m_end_ptr[src_rank_idx] = prefix;
+            if (observe_waves and thread_idx == 0)
+                wave_scan[wave] = clock64();
         }
         if (thread_idx == 0) {
             if constexpr (kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
@@ -460,6 +475,21 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             metadata_probe[5] = counts_seen;
             metadata_probe[6] = prefix_issued;
             metadata_probe[7] = simt_end;
+        }
+    }
+
+    // 在原有前缀和 routed block count 都发布后再写探针。每个 lane 写自己的时间戳，离线取最大值。
+    if (observe_waves) {
+        #pragma unroll
+        for (uint32_t wave = 0; wave < 2; ++wave) {
+            auto slots = metadata_detail + wave * (3 + 2 * kNumThreadsPerWarp);
+            if (thread_idx == 0) {
+                slots[0] = wave_poll[wave];
+                slots[1] = wave_reduced[wave];
+                slots[2] = wave_scan[wave];
+            }
+            slots[3 + thread_idx] = wave_loaded[wave];
+            slots[3 + kNumThreadsPerWarp + thread_idx] = wave_stored[wave];
         }
     }
 

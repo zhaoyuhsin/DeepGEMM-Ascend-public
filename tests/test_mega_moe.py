@@ -13,7 +13,7 @@ import torch.multiprocessing
 
 import deep_gemm
 from deep_gemm.mega.pod_union_policy import select_pod_union_flash_policy
-from deep_gemm.mega.timer import allocate_timer, export_trace
+from deep_gemm.mega.timer import M0_DISPATCH_PROBE_ENABLE, allocate_timer, export_trace
 from deep_gemm.mega.clock_align import ClockAlign
 from deep_gemm.testing import bench_msprof
 from deep_gemm.testing.envs import dist_print, init_dist
@@ -117,6 +117,7 @@ class MegaMoECase:
         assert not rms_norm or rms_eps is not None, 'rms_eps is required when rms_norm is enabled'
         self.routing = routing
         self.combine_urma = False
+        self.head_trace_mode = 0
         self.clock_align = None
         rank_idx, num_ranks = group.rank(), group.size()
         num_experts_per_rank = num_experts // num_ranks
@@ -196,6 +197,8 @@ class MegaMoECase:
                                       low_latency, timer, combine_urma=combine_urma, before_launch=aligned_launch)
         if timer is not None:
             timer.zero_()
+            if self.head_trace_mode:
+                timer[M0_DISPATCH_PROBE_ENABLE:M0_DISPATCH_PROBE_ENABLE + 1].fill_(self.head_trace_mode)
         out = self.y if out is None else out
         rms_weight = self.rms_weight if use_rms_norm else None
         deep_gemm.fp8_fp4_mega_moe(
@@ -386,7 +389,11 @@ def test(local_rank, args):
             5 if policies[config].union_sync == 'v5' else 0)[0]
         return num_bytes, capacity, experts, topk, shared
 
+    if args.head_trace_mode and group.size() != 64:
+        raise ValueError(f'head trace requires 64 ranks, got {group.size()}')
     policies = {config: select_policy(config) for config in args.configs}
+    if args.head_trace_mode and any(policy.backend != 'v0' for policy in policies.values()):
+        raise ValueError('head trace requires URMA Combine V0; check the BS32 policy and environment')
     rank_hosts = [r // args.num_processes for r in range(num_ranks)]
     bases = {}
     # 两种布局分别复用一块 GM。URMA 在分片 JIT 前由全 rank 一起建链。
@@ -422,6 +429,7 @@ def test(local_rank, args):
             policy = policies[config]
             case.buffer.destroy()
             case.combine_urma = policy.combine_urma
+            case.head_trace_mode = args.head_trace_mode
             case.buffer = deep_gemm.SymmBuffer(
                 group, num_experts, max(num_tokens, 1) if capacity is None else capacity, num_topk,
                 hidden, intermediate_hidden, num_shared_experts=shared, base=bases[policy.union_sync])
@@ -471,19 +479,22 @@ def test(local_rank, args):
                 if args.timer_dir is not None or args.measure_timer:
                     run_timed = partial(case.run_fused, low_latency=args.low_latency, timer=timer)
                     sync_before_forward(group)
-                    alignment = None
-                    for iteration in range(args.timer_warmups + 1):
+                    result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
+                    trace_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
+                    for iteration in range(args.timer_warmups + args.head_trace_samples):
+                        alignment = None
                         if clock_align is not None:
                             with clock_align.launch(f'case{case_idx}/launch{iteration}') as (alignment, before_launch):
                                 run_timed(before_launch=before_launch)
                         else:
                             run_timed()
-                    result_root = args.timer_dir if args.timer_dir is not None else args.samples_dir
-                    trace_dir = result_root / f'case{case_idx:03d}_bs{num_tokens}_shared{shared}'
-                    if timer is not None:
-                        # copy 等待当前 stream 完成后解码原生 timer。
-                        count = export_trace(timer.cpu().numpy(), trace_dir, rank=rank, clock_alignment=alignment)
-                        print(f'rank {rank}: {count} timer events in {trace_dir}', flush=True)
+                        sample = iteration - args.timer_warmups
+                        if timer is not None and sample >= 0:
+                            sample_dir = (trace_dir / f'sample{sample:03d}'
+                                          if args.head_trace_samples > 1 else trace_dir)
+                            # copy 等待当前 stream 完成后解码原生 timer。
+                            count = export_trace(timer.cpu().numpy(), sample_dir, rank=rank, clock_alignment=alignment)
+                            print(f'rank {rank}: {count} timer events in {sample_dir}', flush=True)
                     if args.measure_timer:
                         measured_clocks = []
 
@@ -558,11 +569,29 @@ if __name__ == '__main__':
                         help='warm up 10 timer-on forwards per case, then export the 11th to rank-local CSV and JSON')
     parser.add_argument('--timer-warmups', type=int, default=10,
                         help='timer-on warmups before the separate trace capture (default: 10)')
+    parser.add_argument('--head-trace-mode', type=int, choices=(0, 2, 3),
+                        help='EP64 BS32: 2 probes Count and dispatch head; 3 also observes M0 MTE3/atomic completion')
+    parser.add_argument('--head-trace-samples', type=int, help='export this many aligned trace launches')
     parser.add_argument('--profile-timer', action='store_true',
                         help='enable device timer for every fused profiling sample; --timer-dir alone only exports a trace')
     parser.add_argument('--skip-baseline-timing', action='store_true', help='keep reference correctness but omit reference profiling')
     parser.add_argument('--skip-baseline', action='store_true', help='skip baseline profiling and correctness checks')
     args = parser.parse_args()
+    # 受限 SSH 的 worker 保持原有参数格式，从这个源码快照取细打点默认值。
+    trace_shape = (args.timer_dir is not None and args.num_tokens == [32]
+                   and args.num_processes == 8 and os.environ.get('WORLD_SIZE') == '8')
+    if args.head_trace_mode is None:
+        args.head_trace_mode = 3 if trace_shape else 0
+    if args.head_trace_samples is None:
+        args.head_trace_samples = 10 if args.head_trace_mode else 1
+    if args.head_trace_samples < 1 or (args.head_trace_samples > 1 and not args.head_trace_mode):
+        parser.error('--head-trace-samples must be positive; values above one require --head-trace-mode')
+    if args.head_trace_mode and (
+        args.timer_dir is None or not args.clock_align or args.num_tokens != [32] or args.low_latency != '1'
+        or args.num_experts != [384] or args.num_max_tokens_per_rank not in ([None], [32])
+        or args.measure_timer or args.profile_timer
+    ):
+        parser.error('head traces require --timer-dir, clock alignment, EP64 BS32 capacity32 low-latency, and 384 experts')
     if args.measure_timer and args.timer_dir is None and args.samples_dir is None:
         parser.error('--measure-timer requires --timer-dir or --samples-dir')
     if args.profile_timer and args.skip_prof:
