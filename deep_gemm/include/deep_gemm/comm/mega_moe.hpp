@@ -144,6 +144,19 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
+template <const auto& kWorkspace>
+__aicore__ constexpr __gm__ uint64_t* inline_count_slot(
+    __gm__ uint8_t* buffer, uint64_t bank, uint32_t source, uint32_t local_expert) {
+    constexpr auto& config = kWorkspace.config;
+    constexpr uint32_t kCountWordsPerSource = layout::kNumMaxExperts / config.num_ranks;
+    // EP64 每个来源保留 16 个 32 位槽，6 个专家的 8 B 记录使用其中 12 个。
+    static_assert(2 * (config.num_experts / config.num_ranks) <= kCountWordsPerSource);
+    static_assert(kCountWordsPerSource % 2 == 0);
+    static_assert(kWorkspace.expert_recv_count.offset % sizeof(uint64_t) == 0);
+    const uint64_t index = bank * layout::kNumMaxExperts + config.get_expert_recv_idx(source, 2 * local_expert);
+    return kWorkspace.expert_recv_count.template get_ptr<uint64_t>(buffer, index);
+}
+
 template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
@@ -151,9 +164,20 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                      __gm__ int64_t* metadata_probe) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
+    constexpr bool kInlineCount = kLowLatency and kNumExpertsPerRank == 6 and
+        (kConfig.num_ranks == 32 or kConfig.num_ranks == 64) and kConfig.num_max_tokens_per_rank == 32 and
+        not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m;
+    constexpr uint64_t kInlineArrival = 1ull << 63;
+    constexpr uint32_t kInlineCountShift = 48, kInlineTokenShift = 32;
+    constexpr uint32_t kInlineCountMask = 0x7fffu, kInlineTokenMask = 0xffffu;
+    static_assert(not kInlineCount or kConfig.num_max_tokens_per_rank * kConfig.num_topk <= kInlineTokenMask);
+    static_assert(layout::kNumFastSrcSlotsPerExpert <= kInlineCountMask);
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     // Cover destination ranks and one expert per sending thread group, within the core budget.
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), kNumAICores);
+    static_assert(not kInlineCount or kConfig.num_ranks >= kNumAICores);
+    constexpr uint32_t kInlineSendExperts = kInlineCount ?
+        (kConfig.num_experts + kNumAICores - 1) / kNumAICores : 1;
     const uint32_t thread_idx = threadIdx.x;
     // SIMT clock64 is independent from the Scalar system clock in the outer trace.
     const bool observe = kTimer and kLowLatency and kNumExpertsPerRank == 6 and metadata_probe != nullptr and thread_idx == 0;
@@ -172,7 +196,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
     const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
     __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
-    static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
+    alignas(32) __ubuf__ uint64_t ub_first_routes[kInlineSendExperts];
+    static_assert(sizeof(ub_expert_send_count) + sizeof(ub_first_routes) +
+                  kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
     if (sends_metadata) {
         for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
@@ -216,6 +242,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 if (expert_idx < expert_begin or expert_idx >= expert_end)
                     continue;
                 const uint32_t slot_idx = asc_atomic_add(ub_expert_send_count + expert_idx, 1u);
+                if constexpr (kInlineCount) {
+                    if (slot_idx == 0) {
+                        const uint32_t weight = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+                        ub_first_routes[expert_idx - expert_begin] = (static_cast<uint64_t>(token_topk_idx) << kInlineTokenShift) | weight;
+                    }
+                }
                 expert_token_topk_idx[static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert + slot_idx] = token_topk_idx;
             }
         }
@@ -232,11 +264,24 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         const auto send_counts = [&]() __aicore__ __simt_callee__ {
             for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
-                asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
-                    meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
-                    layout::kCountArrivalBit | ub_expert_send_count[expert_idx]);
-                if (observe and expert_idx == 0)
-                    count_issued = clock64();
+                const uint32_t count = ub_expert_send_count[expert_idx];
+                if constexpr (kInlineCount) {
+                    const uint64_t first_route = count != 0 ? ub_first_routes[expert_idx - expert_begin] : 0;
+                    const uint64_t packet = kInlineArrival | (static_cast<uint64_t>(count) << kInlineCountShift) | first_route;
+                    asc_stcg(inline_count_slot<kWorkspace>(remote_base, meta_bank, rank_idx,
+                                                         expert_idx % kNumExpertsPerRank), packet);
+                    if (observe and expert_idx == 0) {
+                        count_issued = clock64();
+                        if (count != 0)
+                            route_issued = count_issued;
+                    }
+                } else {
+                    asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
+                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
+                        layout::kCountArrivalBit | count);
+                    if (observe and expert_idx == 0)
+                        count_issued = clock64();
+                }
             }
         };
         if constexpr (kLowLatency)
@@ -256,7 +301,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
             // Ship route weights with indices to avoid per-route remote Scalar reads
-            for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
+            for (uint32_t slot_idx = lane_idx + (kInlineCount ? 1 : 0);
+                 slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 const auto dst_meta_ptr = kLowLatency
@@ -293,13 +339,32 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
             if (src_rank_idx < kConfig.num_ranks) {
-                const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                    kWorkspace.expert_recv_count.get_ptr(buffer,
-                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
-                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                *recv_count_ptr = 0;
-                prefix &= layout::kCountValueMask;
+                if constexpr (kInlineCount) {
+                    const auto recv = inline_count_slot<kWorkspace>(buffer, meta_bank, src_rank_idx, local_expert_idx);
+                    uint64_t packet;
+                    DG_SIMT_WAIT_UNTIL(((packet = asc_ldcg(recv)) & kInlineArrival) != 0,
+                        __asc_simt_vf::printf("MegaMoE inline count timeout: core=%u expert=%u source=%u\n",
+                                              core_idx, local_expert_idx, src_rank_idx));
+                    asc_stcg(recv, uint64_t{0});
+                    prefix = (packet >> kInlineCountShift) & kInlineCountMask;
+                    if (prefix != 0) {
+                        // 把首条路由补到原表。前缀发布前的 fence 同样覆盖这笔本地写。
+                        const auto route = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                            meta_bank * layout::kFastSrcMetadataBankElems +
+                            kConfig.get_src_metadata_idx(local_expert_idx, src_rank_idx, 0,
+                                                        layout::kNumFastSrcSlotsPerExpert));
+                        const uint64_t token = (packet >> kInlineTokenShift) & kInlineTokenMask;
+                        asc_stcg(route, (packet << 32) | layout::kRecordArrivalBit | token);
+                    }
+                } else {
+                    const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+                        kWorkspace.expert_recv_count.get_ptr(buffer,
+                            meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                        __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    *recv_count_ptr = 0;
+                    prefix &= layout::kCountValueMask;
+                }
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
             const uint32_t nonempty = prefix != 0;
