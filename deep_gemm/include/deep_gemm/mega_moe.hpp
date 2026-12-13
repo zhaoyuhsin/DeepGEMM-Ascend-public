@@ -2350,9 +2350,39 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
-        asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
-            dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe);
+        constexpr bool kPackedMetadata = kLowLatency and (kNumRanks == 32 or kNumRanks == 64) and
+            kNumExperts / kNumRanks == 6 and kConfig.num_max_tokens_per_rank == 32 and
+            kConfig.num_max_tokens_per_rank * kConfig.num_topk <= UINT8_MAX;
+        if constexpr (kPackedMetadata) {
+            constexpr auto kPeersPerCore = kNumRanks / kNumAICores;
+            static_assert(kNumRanks % kNumAICores == 0);
+            alignas(64) __ubuf__ uint64_t outbox[kPeersPerCore * comm::kPackedInboxWords];
+            asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer, comm::MetadataPhase::kPreparePacked>>(
+                dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
+                core_idx, ub_offsets, nullptr, nullptr, outbox);
+            notify<PIPE_V, PIPE_S>(kMetadataDone);
+            wait<PIPE_V, PIPE_S>(kMetadataDone);
+            const auto bank = (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1) & 1ull;
+            #pragma unroll
+            for (uint32_t peer = 0; peer < kPeersPerCore; ++peer) {
+                const auto peer_base = layout::SymBuffer::map(buffer, core_idx * kPeersPerCore + peer, ub_offsets);
+                const auto inbox = comm::packed_metadata_inbox<kWorkspace>(peer_base, bank, rank_idx);
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint8_t*>(inbox),
+                    reinterpret_cast<__ubuf__ uint8_t*>(outbox + peer * comm::kPackedInboxWords),
+                    1, comm::kPackedInboxBytes, asc_store_l2_cache_mode::NOTALLOC_CLEAN,
+                    comm::kPackedInboxBytes, comm::kPackedInboxBytes);
+            }
+            constexpr PipeEvent<PIPE_MTE3, PIPE_V> kInboxSent{0};
+            notify<PIPE_MTE3, PIPE_V>(kInboxSent);
+            wait<PIPE_MTE3, PIPE_V>(kInboxSent);
+            asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer, comm::MetadataPhase::kReceivePacked>>(
+                dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
+                core_idx, ub_offsets, cumulative_local_expert_recv_stats, nullptr, nullptr);
+        } else {
+            asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
+                dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
+                core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe, nullptr);
+        }
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish

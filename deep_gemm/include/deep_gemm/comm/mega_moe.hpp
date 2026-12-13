@@ -144,11 +144,48 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
-template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
+enum class MetadataPhase { kFull, kPreparePacked, kReceivePacked };
+
+constexpr uint32_t kPackedInboxWords = 8, kPackedInboxBytes = 64;
+constexpr uint64_t kPackedInboxTail = layout::kNumMaxRanks * kPackedInboxWords;
+constexpr uint64_t kPackedInboxReady = 0x8080808080808080ull;
+
+template <const auto& kWorkspace>
+__aicore__ constexpr __gm__ uint64_t* packed_metadata_inbox(
+    __gm__ uint8_t* buffer, uint64_t bank, uint32_t source_rank) {
+    // 在未分配的 bank 尾部保留每个来源 rank 的一条 64 B 记录，宿主布局不变。
+    static_assert(static_cast<uint64_t>(kWorkspace.config.num_experts) * layout::kNumFastSrcSlotsPerExpert
+                  <= layout::kFastSrcMetadataBankElems - kPackedInboxTail);
+    return kWorkspace.fast_src_metadata.get_ptr(buffer, (bank + 1) * layout::kFastSrcMetadataBankElems -
+        kPackedInboxTail + source_rank * kPackedInboxWords);
+}
+
+// BS32 的 count 和 token-topk 索引各占 8 bit。每字节带到达位，
+// 接收方等全部字节，允许 64 B DMA 以更细粒度变得可见。
+__aicore__ constexpr uint64_t encode_packed_metadata(uint32_t count, uint32_t index, uint32_t weight) {
+    const uint64_t payload = (static_cast<uint64_t>(count) << 40) |
+                             (static_cast<uint64_t>(index) << 32) | weight;
+    uint64_t tagged = kPackedInboxReady;
+    #pragma unroll
+    for (uint32_t byte = 0; byte < 7; ++byte)
+        tagged |= ((payload >> (7 * byte)) & 0x7full) << (8 * byte);
+    return tagged;
+}
+
+__aicore__ constexpr uint64_t decode_packed_metadata(uint64_t tagged) {
+    uint64_t payload = 0;
+    #pragma unroll
+    for (uint32_t byte = 0; byte < 7; ++byte)
+        payload |= ((tagged >> (8 * byte)) & 0x7full) << (7 * byte);
+    return payload;
+}
+
+template <const auto& kWorkspace, bool kLowLatency, bool kTimer,
+          MetadataPhase kPhase = MetadataPhase::kFull>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
-                     __gm__ int64_t* metadata_probe) {
+                     __gm__ int64_t* metadata_probe, __ubuf__ uint64_t* outbox) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -168,7 +205,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
     }
 
-    const bool sends_metadata = core_idx < num_metadata_cores;
+    const bool sends_metadata = kPhase != MetadataPhase::kReceivePacked and core_idx < num_metadata_cores;
     const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
     const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
     __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
@@ -239,8 +276,25 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     count_issued = clock64();
             }
         };
-        if constexpr (kLowLatency)
+        if constexpr (kPhase == MetadataPhase::kPreparePacked) {
+            static_assert(kNumExpertsPerRank == 6 and kLowLatency);
+            static_assert(kConfig.num_max_tokens_per_rank * kConfig.num_topk <= UINT8_MAX);
+            if (thread_idx < (expert_end - expert_begin) / kNumExpertsPerRank * kPackedInboxWords) {
+                const auto lane = thread_idx % kPackedInboxWords;
+                const auto expert = expert_begin + thread_idx / kPackedInboxWords * kNumExpertsPerRank + lane;
+                uint32_t count = 0, index = 0, weight = 0;
+                if (lane < kNumExpertsPerRank) {
+                    count = ub_expert_send_count[expert];
+                    if (count != 0) {
+                        index = expert_token_topk_idx[static_cast<uint64_t>(expert) * kConfig.num_src_slots_per_expert];
+                        weight = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, index);
+                    }
+                }
+                outbox[thread_idx] = encode_packed_metadata(count, index, weight);
+            }
+        } else if constexpr (kLowLatency) {
             send_counts();
+        }
         // Each warp sends one expert at a time
         constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
         const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
@@ -256,7 +310,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
             // Ship route weights with indices to avoid per-route remote Scalar reads
-            for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
+            constexpr uint32_t kInlineRows = kPhase == MetadataPhase::kPreparePacked ? 1 : 0;
+            for (uint32_t slot_idx = lane_idx + kInlineRows; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
                 const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
                 const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
                 const auto dst_meta_ptr = kLowLatency
@@ -281,6 +336,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         }
     }
 
+    if constexpr (kPhase == MetadataPhase::kPreparePacked)
+        return;
+
     // Retire outgoing counts while the first warp builds incoming prefixes.
     uint32_t num_contributed_m_blocks = 0, contributed_phase0_blocks = 0;
     for (uint32_t local_expert_idx = core_idx; thread_idx < kNumThreadsPerWarp and local_expert_idx < kNumExpertsPerRank; local_expert_idx += kNumAICores) {
@@ -293,13 +351,32 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const uint32_t src_rank_idx = src_rank_begin + thread_idx;
             uint32_t prefix = 0;
             if (src_rank_idx < kConfig.num_ranks) {
-                const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
-                    kWorkspace.expert_recv_count.get_ptr(buffer,
-                        meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
-                DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
-                    __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
-                *recv_count_ptr = 0;
-                prefix &= layout::kCountValueMask;
+                if constexpr (kPhase == MetadataPhase::kReceivePacked) {
+                    auto slot = packed_metadata_inbox<kWorkspace>(buffer, meta_bank, src_rank_idx) + local_expert_idx;
+                    uint64_t tagged;
+                    DG_SIMT_WAIT_UNTIL(((tagged = asc_ldcg(slot)) & kPackedInboxReady) == kPackedInboxReady,
+                        __asc_simt_vf::printf("MegaMoE packed count timeout: core=%u expert=%u source=%u\n",
+                                              core_idx, local_expert_idx, src_rank_idx));
+                    const auto payload = decode_packed_metadata(tagged);
+                    prefix = static_cast<uint32_t>(payload >> 40);
+                    if (prefix != 0) {
+                        // 沿用 AIV1 的路由表接口，在发布前缀之前补齐本卡槽 0。
+                        const auto first = kWorkspace.fast_src_metadata.get_ptr(buffer,
+                            meta_bank * layout::kFastSrcMetadataBankElems +
+                            kConfig.get_src_metadata_idx(local_expert_idx, src_rank_idx, 0,
+                                                        layout::kNumFastSrcSlotsPerExpert));
+                        asc_stcg(first, (payload << 32) | layout::kRecordArrivalBit | ((payload >> 32) & 0xffull));
+                    }
+                    asc_stcg(slot, uint64_t{0});
+                } else {
+                    const auto recv_count_ptr = reinterpret_cast<__gm__ volatile uint32_t*>(
+                        kWorkspace.expert_recv_count.get_ptr(buffer,
+                            meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(src_rank_idx, local_expert_idx)));
+                    DG_SIMT_WAIT_UNTIL((prefix = *recv_count_ptr) != 0,
+                        __asc_simt_vf::printf("MegaMoE source count timeout: core=%u expert=%u source=%u\n", core_idx, local_expert_idx, src_rank_idx));
+                    *recv_count_ptr = 0;
+                    prefix &= layout::kCountValueMask;
+                }
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
             const uint32_t nonempty = prefix != 0;
