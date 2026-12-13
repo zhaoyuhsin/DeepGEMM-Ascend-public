@@ -166,24 +166,25 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     if constexpr (kLowLatency) {
         if (thread_idx == 0)
             ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
-        asc_syncthreads();
     }
-    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
 
-    if (core_idx < num_metadata_cores) {
-        uint64_t next_epoch = 0;
-        const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
-        const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
-        const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
-        // Metadata owns this UB scratch until the VF completes
-        __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
-        static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
-
-        // Zero this core's expert counters
+    const bool sends_metadata = core_idx < num_metadata_cores;
+    const uint32_t expert_begin = core_idx * kConfig.num_experts / num_metadata_cores;
+    const uint32_t expert_end = (core_idx + 1) * kConfig.num_experts / num_metadata_cores;
+    __ubuf__ uint32_t ub_expert_send_count[kConfig.num_experts];
+    static_assert(sizeof(ub_expert_send_count) + kConfig.num_ranks * sizeof(int64_t) <= UBSizeBytes, "Metadata UB overflow");
+    if (sends_metadata) {
         for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads)
             ub_expert_send_count[expert_idx] = 0;
+    }
+    // bank 的加载和计数清零彼此独立。只收 count 的核也要等 bank 可读。
+    if (kLowLatency or sends_metadata)
         asc_syncthreads();
+    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
 
+    if (sends_metadata) {
+        uint64_t next_epoch = 0;
+        const auto expert_token_topk_idx = kWorkspace.expert_token_topk_idx.get_ptr(buffer);
         const uint32_t dst_rank_begin = expert_begin / kNumExpertsPerRank;
         const uint32_t dst_rank_end = simt::ceil_div(expert_end, kNumExpertsPerRank);
         // Overlap peer retirement checks with local route staging.
