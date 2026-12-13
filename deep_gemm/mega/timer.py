@@ -10,7 +10,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 13
+TIMER_PROTOCOL_VERSION = 16
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -40,6 +40,11 @@ M0_METADATA_SIMT = 'AIV_METADATA_M0_SIMT'
 M0_SIMT_FIELDS = ('simt_start_cycle', 'simt_prep_done_cycle', 'simt_count_issued_cycle',
                   'simt_route_issued_cycle', 'simt_count_poll_start_cycle', 'simt_counts_seen_cycle',
                   'simt_prefix_issued_cycle', 'simt_end_cycle')
+M0_WAVE_FIELDS = ('poll_begin_cycle', 'last_count_read_cycle', 'last_local_store_cycle',
+                  'nonempty_reduced_cycle', 'prefix_scan_done_cycle', 'last_src_rank')
+M0_WAVE_COLUMNS = tuple(f'count_w{wave}_{name}' for wave in range(2) for name in M0_WAVE_FIELDS)
+M0_PACKET_FIELDS = ('packed_prepare_begin_cycle', 'packed_prepare_observed_cycle',
+                    'packed_submit_begin_cycle', 'packed_submit_end_cycle', 'packed_receive_call_submitted_cycle')
 MAX_DYNAMIC_ITER = 8192
 N_CORE_COUNT = 96
 
@@ -60,6 +65,9 @@ MAX_TAGGED_ITER = 256
 TAG_FAMILIES_V4 = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_ISSUE', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
 TAG_FAMILIES = ('AIV_DISPATCH_WAIT', 'AIV_DISPATCH_SYNC', 'AIC_GMM1_ISSUE')
 TAGS_PER_CORE = len(TAG_FAMILIES) * MAX_TAGGED_ITER
+M0_METADATA_DETAIL_BASE = N_TIMING_COUNT_END + TAGS_PER_CORE
+M0_WAVE_WORDS = 3 + 2 * 32
+M0_PACKET_OFFSET = 2 * M0_WAVE_WORDS
 OLD_COUNT_END = N_CORE_COUNT * (V8_COUNTERS_PER_CORE + DYNAMIC_ITER_PER_CORE)
 V4_BUFFER_SIZE = OLD_COUNT_END + N_CORE_COUNT * len(TAG_FAMILIES_V4) * MAX_TAGGED_ITER
 WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE
@@ -133,7 +141,7 @@ def _work_tag(raw, core, family, index, base, protocol):
 def _decode(raw, rank):
     if len(raw) == TOTAL_BUFFER_SIZE:
         protocol = int(raw[VERSION_OFFSET])
-        if protocol not in (10, 11, 12, TIMER_PROTOCOL_VERSION):
+        if protocol not in (10, 11, 12, 13, TIMER_PROTOCOL_VERSION):
             raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     else:
         protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8}.get(len(raw))
@@ -267,10 +275,41 @@ def _decode(raw, rank):
                 if not first <= mark <= last:
                     raise ValueError(f'rank {rank}: absent enclosing AIV_METADATA event')
                 args = {key: first_simt + offset for key, offset in recorded.items()}
+                if protocol >= 16:
+                    args.update(_metadata_detail(raw, rank, first_simt, mark))
                 events.append((rank, core, 'AIV0', M0_METADATA_SIMT, -1, mark, mark, 0, None, args))
     if protocol >= 10:
         _resolve_publications(events)
     return protocol, events
+
+
+def _metadata_detail(raw, rank, first_simt, metadata_end):
+    """Summarize the two e0 Count waves. SIMT and Scalar timestamps stay in their own clocks."""
+    base = M0_METADATA_DETAIL_BASE
+    values = [int(raw[base + i]) for i in range(M0_PACKET_OFFSET + len(M0_PACKET_FIELDS))]
+    result = {}
+    if any(values[:M0_PACKET_OFFSET]):
+        for wave in range(2):
+            at = wave * M0_WAVE_WORDS
+            clocks = values[at:at + M0_WAVE_WORDS]
+            offsets = [(value - first_simt) % (1 << 64) for value in clocks]
+            poll, reduced, scan = offsets[:3]
+            reads, stores = offsets[3:35], offsets[35:]
+            last_lane = max(range(32), key=reads.__getitem__)
+            last_read, last_store = reads[last_lane], max(stores)
+            if (not all(clocks) or not poll <= last_read <= last_store <= reduced <= scan < (1 << 63)
+                    or any(read > store for read, store in zip(reads, stores))):
+                raise ValueError(f'rank {rank}: invalid SIMT Count wave {wave}')
+            summary = (poll, last_read, last_store, reduced, scan)
+            for key, value in zip(M0_WAVE_FIELDS[:-1], summary):
+                result[f'count_w{wave}_{key}'] = first_simt + value
+            result[f'count_w{wave}_last_src_rank'] = 32 * wave + last_lane
+    packet = values[M0_PACKET_OFFSET:]
+    if any(packet):
+        if not all(packet) or packet != sorted(packet) or packet[-1] > metadata_end:
+            raise ValueError(f'rank {rank}: invalid packed metadata Scalar checkpoints {packet}')
+        result.update(zip(M0_PACKET_FIELDS, packet))
+    return result
 
 
 def _resolve_publications(events):
@@ -344,6 +383,8 @@ def export_trace(raw, directory, rank=0, clock_alignment=None):
             details += ('producer_end_cycle', 'shared', 'block_end')
         if protocol >= 12:
             details += ('src_rank', 'src_slot', *M0_SIMT_FIELDS)
+        if protocol >= 16:
+            details += (*M0_WAVE_COLUMNS, *M0_PACKET_FIELDS)
         writer.writerow(('rank', 'core', 'lane', 'family', 'local_index', 'start_cycle', 'end_cycle',
                          'routed_tile', 'dispatch_rows', 'category', *details))
         for event in events:

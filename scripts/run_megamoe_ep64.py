@@ -119,6 +119,9 @@ def launch(args, output, code):
                 test += ['--combine-policy', args.combine_policy]
             if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
                 test += ['--clock-align', str(args.clock_align), '--clock-align-lead-us', str(args.clock_align_lead_us)]
+            if os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') != '1':
+                test += ['--head-trace-mode', str(args.head_trace_mode),
+                         '--head-trace-samples', str(args.head_trace_samples)]
             if args.measure_timer:
                 test.append('--measure-timer')
             if args.timer or args.measure_timer:
@@ -193,6 +196,54 @@ def summarize_rank_samples(samples):
                 all_rank_duration_us=distribution([x for row in samples for x in row]))
 
 
+def read_trace(directory, rank, clock_align, head_mode):
+    stem = directory / f'rank{rank:04d}_timer'
+    for ext in ('.csv', '.json'):
+        file = stem.with_suffix(ext)
+        if file.stat().st_size == 0:
+            raise RuntimeError(f'Empty trace: {file}')
+    trace = json.loads(stem.with_suffix('.json').read_text(encoding='utf-8'))
+    metadata = trace['metadata']
+    protocol = metadata['timer_protocol']
+    if protocol not in (4, 8, 10, 11, 12, 13, 16):
+        raise RuntimeError(f'Unexpected timer protocol {protocol}: {directory}, rank {rank}')
+    alignment = metadata.get('clock_alignment')
+    if clock_align and (not alignment or 'release_skew_cycles' not in alignment):
+        raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
+    result = dict(kernel_us=metadata['kernel_span_us'], clock_alignment=alignment)
+    if head_mode:
+        if protocol != 16 or metadata.get('dispatch_probe_mode') != head_mode:
+            raise RuntimeError(f'Wrong head trace protocol or mode: {directory}, rank {rank}')
+        events = trace['traceEvents']
+        head = next((e['args'] for e in events if e['name'] == 'AIV_METADATA_M0_SIMT'), {})
+        if 'count_w1_last_src_rank' not in head:
+            raise RuntimeError(f'Missing two-wave e0 Count data: {directory}, rank {rank}')
+        release_us = (alignment.get('release_cycle', alignment['reference_cycle']) - alignment['reference_cycle']) / 1000
+        first_gmm1 = min(e['ts'] for e in events if e['name'].startswith('AIC_GMM1_ISSUE_'))
+        result.update(first_routed_gmm1_us=first_gmm1 - release_us)
+        for wave in range(2):
+            poll, read, store, reduce, scan = [head[f'count_w{wave}_{name}_cycle'] for name in
+                                              ('poll_begin', 'last_count_read', 'last_local_store',
+                                               'nonempty_reduced', 'prefix_scan_done')]
+            result.update({
+                f'w{wave}_poll_to_last_read_cycles': read - poll,
+                f'w{wave}_last_read_to_last_store_cycles': store - read,
+                f'w{wave}_last_store_to_reduce_cycles': reduce - store,
+                f'w{wave}_reduce_to_prefix_scan_cycles': scan - reduce,
+                f'w{wave}_last_src_rank': head[f'count_w{wave}_last_src_rank'],
+            })
+    return result
+
+
+def summarize_head_trace(rows):
+    per_sample = {}
+    for row in rows:
+        per_sample.setdefault(row['sample'], []).append(row)
+    metrics = [key for key in rows[0] if key.endswith('_cycles')] + ['first_routed_gmm1_us', 'kernel_us']
+    return {key: distribution([max(row[key] for row in sample) for sample in per_sample.values()])
+            for key in metrics}
+
+
 def verify(args, output):
     world = len(args.hosts) * args.num_processes
     summary, timings, percentiles = [], [], []
@@ -206,21 +257,10 @@ def verify(args, output):
         for rank in range(world):
             directory = output / f'node{rank // args.num_processes:02d}' / f'case{case:03d}_bs{bs}_shared1'
             if args.timer:
-                for ext in ('csv', 'json'):
-                    path = directory / f'rank{rank:04d}_timer.{ext}'
-                    if path.stat().st_size == 0:
-                        raise RuntimeError(f'Empty trace: {path}')
-                with (directory / f'rank{rank:04d}_timer.json').open() as f:
-                    trace = json.load(f)
-                metadata = trace['metadata']
-                if metadata['timer_protocol'] not in (4, 8, 10, 11, 12, 13):
-                    raise RuntimeError(f'Unexpected timer protocol {metadata["timer_protocol"]}: {directory}, rank {rank}')
-                alignment = metadata.get('clock_alignment')
-                if args.clock_align and (not alignment or 'release_skew_cycles' not in alignment):
-                    raise RuntimeError(f'Missing verified clock alignment: {directory}, rank {rank}')
-                summary.append(dict(tokens_per_rank=bs, rank=rank,
-                                    kernel_us=metadata['kernel_span_us'],
-                                    clock_alignment=alignment))
+                for sample in range(args.head_trace_samples):
+                    trace_dir = directory / f'sample{sample:03d}' if args.head_trace_samples > 1 else directory
+                    result = read_trace(trace_dir, rank, args.clock_align, args.head_trace_mode)
+                    summary.append(dict(tokens_per_rank=bs, rank=rank, sample=sample, **result))
             if args.measure_timer or not args.timer:
                 path = directory / f'rank{rank:04d}_msprof.csv'
                 with path.open(newline='') as f:
@@ -266,6 +306,9 @@ def verify(args, output):
         (output / 'kernel_distributions.json').write_text(json.dumps(timings, indent=2) + '\n')
     if args.timer:
         (output / 'timer_summary.json').write_text(json.dumps(summary, indent=2) + '\n')
+        if args.head_trace_mode:
+            breakdown = summarize_head_trace(summary)
+            (output / 'head_trace_summary.json').write_text(json.dumps(breakdown, indent=2) + '\n')
     elif percentiles:
         with (output / 'rank_max_percentiles.csv').open('w', newline='') as f:
             writer = csv.writer(f)
@@ -295,6 +338,8 @@ def main():
     parser.add_argument('--clock-align-lead-us', type=int, default=200000, help='对齐预留时间，默认 200000 us')
     parser.add_argument('--measure-timer', action='store_true',
                         help='额外采集 30 轮融合 task PMU 耗时与每轮 rank 极差，支持 timer=0/1，默认关闭')
+    parser.add_argument('--head-trace-mode', type=int, choices=(0, 2, 3))
+    parser.add_argument('--head-trace-samples', type=int)
     parser.add_argument('--port', type=int, default=8361)
     parser.add_argument('--timeout', type=int, default=3600, help='worker timeout in seconds')
     deployed_env = DEPLOYMENT / 'etc/worker-env.sh'
@@ -304,6 +349,19 @@ def main():
         parser.set_defaults(hosts=DEPLOYED_HOSTS, python=DEPLOYED_PYTHON, env_file=str(deployed_env), port=47731)
     restricted = os.environ.get('MEGAMOE_EP64_RESTRICTED_SSH') == '1'
     args = parser.parse_args()
+    trace_shape = args.timer and args.num_tokens == [32] and len(args.hosts) == 8 and args.num_processes == 8
+    if restricted and (args.head_trace_mode is not None or args.head_trace_samples is not None):
+        parser.error('the deployed SSH worker uses the snapshot defaults; omit explicit --head-trace-* flags')
+    if args.head_trace_mode is None:
+        args.head_trace_mode = 3 if trace_shape else 0
+    if args.head_trace_samples is None:
+        args.head_trace_samples = 10 if args.head_trace_mode else 1
+    if args.head_trace_samples < 1 or (args.head_trace_samples > 1 and not args.head_trace_mode):
+        parser.error('--head-trace-samples must be positive; values above one require --head-trace-mode')
+    if args.head_trace_mode and (not args.timer or not args.clock_align or args.measure_timer or args.low_latency != 1
+                                 or args.num_tokens != [32] or len(args.hosts) != 8 or args.num_processes != 8
+                                 or args.combine_policy != 'auto'):
+        parser.error('head trace requires --timer 1 --clock-align 1 --bs 32, 8x8 ranks, LL=1 and V0 Combine')
     if restricted:
         # 受限 SSH 的 worker 从打包快照读取时钟默认值。
         if args.clock_align != default_clock or args.clock_align_lead_us != 200000 or args.measure_timer or args.low_latency != 1:
