@@ -51,6 +51,63 @@ class Raw:
 
 
 class TimerTests(unittest.TestCase):
+    def test_ep64_count_wave_checkpoints_and_packed_sender_clock(self):
+        raw = Raw()
+        raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 2
+        raw.data[timer.COUNTERS_PER_CORE + 2] = 1600
+        raw.data[timer.COUNTERS_PER_CORE + 3] = 5000
+        simt = timer.N_TIMING_COUNTER + timer.DYNAMIC_ITER_PER_CORE + len(timer.DYNAMIC_NAMES)
+        for index, value in enumerate((20000, 20100, 20200, 20300, 20400, 21000, 21200, 21400)):
+            raw.data[simt + index] = value
+        base = timer.M0_METADATA_DETAIL_BASE
+        for wave, slow_lane in enumerate((7, 28)):
+            poll = 20400 + wave * 500
+            reads = [poll + 60] * 32
+            reads[slow_lane] += 10
+            words = [poll, poll + 110, poll + 140, *reads, *(read + 15 for read in reads)]
+            for index, value in enumerate(words):
+                raw.data[base + wave * timer.M0_WAVE_WORDS + index] = value
+        for index, value in enumerate((1670, 1800, 1820, 1900, 1920)):
+            raw.data[base + timer.M0_PACKET_OFFSET + index] = value
+        events = timer._decode(raw, 0)[1]
+        event = next(row for row in events if row[3] == timer.M0_METADATA_SIMT)
+        args = event[9]
+        self.assertEqual(args['count_w0_last_src_rank'], 7)
+        self.assertEqual(args['count_w1_last_src_rank'], 60)
+        self.assertEqual(args['count_w1_last_local_store_cycle'], 20985)
+        self.assertEqual(args['packed_receive_call_submitted_cycle'], 1920)
+        alignment = dict(reference_cycle=900, offset_cycles=100, release_cycle=910, release_skew_cycles=1)
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('ep64_head_trace_verify', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        raw.event(0, 'AIC_GMM1_ISSUE', 3000, 3100)
+        with TemporaryDirectory() as directory:
+            timer.export_trace(raw, directory, clock_alignment=alignment)
+            summary = runner.read_trace(Path(directory), rank=0, clock_align=True, head_mode=2)
+        self.assertEqual(summary['w0_poll_to_last_read_cycles'], 70)
+        self.assertEqual(summary['w1_last_src_rank'], 60)
+        self.assertAlmostEqual(summary['first_routed_gmm1_us'], 2.19)
+        raw.data[base + 3] = 0
+        with self.assertRaisesRegex(ValueError, 'invalid SIMT Count wave 0'):
+            timer._decode(raw, 0)
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 13
+        args = next(row[9] for row in timer._decode(raw, 0)[1] if row[3] == timer.M0_METADATA_SIMT)
+        self.assertNotIn('count_w0_last_src_rank', args)
+
+    def test_head_trace_summary_takes_each_launch_slowest_rank(self):
+        runner_path = Path(__file__).resolve().parents[1] / 'scripts/run_megamoe_ep64.py'
+        runner_spec = importlib.util.spec_from_file_location('head_ep64_runner', runner_path)
+        runner = importlib.util.module_from_spec(runner_spec)
+        runner_spec.loader.exec_module(runner)
+        rows = [dict(sample=sample, rank=rank, first_routed_gmm1_us=first, kernel_us=kernel)
+                for sample, rank, first, kernel in ((0, 0, 21, 76), (0, 1, 23, 75),
+                                                    (1, 0, 20, 74), (1, 1, 19, 72))]
+        summary = runner.summarize_head_trace(rows)
+        self.assertEqual(summary['first_routed_gmm1_us']['p50'], 21.5)
+        self.assertEqual(summary['kernel_us']['p95'], 75.9)
+
     def test_timer_off_measurement_requires_correct_mode_and_common_clock(self):
         import shutil
         from types import SimpleNamespace
@@ -132,7 +189,7 @@ class TimerTests(unittest.TestCase):
         case = SimpleNamespace(clock_align=Clock(), y=object(), rms_weight=None, rms_eps=None,
                                transformed_l1_weights=None, transformed_l2_weights=None,
                                transformed_shared_l1_weights=None, transformed_shared_l2_weights=None,
-                               buffer=None, activation_clamp=10, combine_urma=False)
+                               buffer=None, activation_clamp=10, combine_urma=False, head_trace_mode=0)
         case.run_fused = MethodType(scope['run_fused'], case)
         buffer = SimpleNamespace(zero_=lambda: events.append('zero'))
         self.assertIs(case.run_fused(timer=buffer, combine_urma=True), case.y)
@@ -173,7 +230,8 @@ class TimerTests(unittest.TestCase):
         runner = importlib.util.module_from_spec(runner_spec)
         runner_spec.loader.exec_module(runner)
         args = SimpleNamespace(hosts=['node0'], num_processes=2, num_tokens=[32],
-                               timer=1, measure_timer=False, clock_align=1, low_latency=1, routing='balanced')
+                               timer=1, measure_timer=False, clock_align=1, low_latency=1, routing='balanced',
+                               head_trace_mode=0, head_trace_samples=1)
         alignment = dict(reference_cycle=900, offset_cycles=100, release_skew_cycles=1)
         with TemporaryDirectory() as directory:
             output = Path(directory)

@@ -1,8 +1,8 @@
 #pragma once
 
 namespace AscendTimer {
-// v13 adds AIV1 startup and prefix observations in the associated AIC lane's reserved count slots.
-constexpr int TIMER_PROTOCOL_VERSION = 13;
+// v16 adds per-source e0 Count observations for both EP64 waves.
+constexpr int TIMER_PROTOCOL_VERSION = 16;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,
@@ -61,6 +61,11 @@ constexpr int N_TIMING_COUNT_END = N_TIMING_COUNTER + N_CORE_COUNT * DYNAMIC_ITE
 constexpr int MAX_TAGGED_ITER = 256;
 constexpr int TAG_FAMILY_COUNT = 3;
 constexpr int TAGS_PER_CORE = TAG_FAMILY_COUNT * MAX_TAGGED_ITER;
+// AIV0 core 0 has no dispatch or GMM1 issue tags. Keep the raw buffer size unchanged.
+constexpr int M0_METADATA_DETAIL_BASE = N_TIMING_COUNT_END + TAGS_PER_CORE;
+constexpr int M0_METADATA_WAVE_WORDS = 3 + 2 * 32;
+constexpr int M0_METADATA_PACKET_OFFSET = 2 * M0_METADATA_WAVE_WORDS;
+static_assert(M0_METADATA_PACKET_OFFSET + 5 <= MAX_TAGGED_ITER);
 constexpr int WORK_TAG_BASE = N_TIMING_COUNT_END + N_CORE_COUNT * TAGS_PER_CORE;
 constexpr int WORK_TAGS_PER_CORE = 4 * MAX_DYNAMIC_ITER;
 constexpr int OBS_TAG_BASE = WORK_TAG_BASE + (N_CORE_COUNT / 3) * WORK_TAGS_PER_CORE;
