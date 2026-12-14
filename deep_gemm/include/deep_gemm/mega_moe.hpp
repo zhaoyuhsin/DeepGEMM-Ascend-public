@@ -1952,7 +1952,15 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                     (active_bank_elems + static_cast<uint64_t>(combine_m_idx) * kConfig.hidden) * sizeof(bfloat16_t);
                 jetty_state->head = jetty.write_at(jetty_state->head, dst_rank_idx, dst_offset, src,
                                                   kConfig.hidden * sizeof(bfloat16_t));
-                if (jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
+                // Only accelerate the final routed block's cross-half payload.
+                // The existing V0 batch and CQE policy remains in effect for earlier blocks.
+                bool early_tail = false;
+                if constexpr (kLowLatency and kConfig.num_ranks == 64 and
+                              kConfig.num_max_tokens_per_rank == 32 and not kConfig.pod_union_fixed_m and
+                              not kConfig.pod_union_phases)
+                    early_tail = not lag_enabled and pool_block_idx + 1 == num_routed_m_blocks and
+                                 rank_idx / 32 != dst_rank_idx / 32;
+                if (early_tail or jetty.num_written_wqes == min(batch_rows, jetty_state->sq_depth - 4))
                     submit_urma(false);
                 continue;
             }
@@ -2360,8 +2368,18 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     const uint64_t current_epoch = kSentinel ? (asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) : 0ull;
     const uint64_t active_bank = kSentinel ? (current_epoch & 1ull) : 0ull;
     const uint32_t prev_tokens = kSentinel ? static_cast<uint32_t>(asc_load_dev(&kWorkspace.retired.get_ptr(buffer)->prev_tokens)) : 0u;
-    const uint32_t num_reduce_tokens = num_tokens > aiv_idx ? ceil_div(num_tokens - aiv_idx, kNumAIVs) : 0;
-    CombineReduceState<kWorkspace> reduce{.token_idx = aiv_idx, .num_remaining_tokens = num_reduce_tokens};
+    uint32_t reduce_token_begin = aiv_idx;
+#if DEEP_GEMM_COMBINE_URMA
+    if constexpr (kSentinel and not kRMSNorm and kNumRanks == 64 and
+                  kNumMaxTokensPerRank == kNumAICores and kPodUnionSync == 0) {
+        // One token per AIV0. Keep aiv_idx physical for inactive-bank reset and
+        // let AIV1 retire its epilogue and CQEs without owning output rows.
+        reduce_token_begin = subblock_idx == 0 ? core_idx : num_tokens;
+    }
+#endif
+    const uint32_t num_reduce_tokens = num_tokens > reduce_token_begin ?
+        ceil_div(num_tokens - reduce_token_begin, kNumAIVs) : 0;
+    CombineReduceState<kWorkspace> reduce{.token_idx = reduce_token_begin, .num_remaining_tokens = num_reduce_tokens};
     if constexpr (kRMSNorm) {
         notify<PIPE_V, PIPE_MTE2, kNumReduceStages>(kReduceInputsEmpty);
         notify<PIPE_MTE3, PIPE_V>(kOutputRowEmpty);
