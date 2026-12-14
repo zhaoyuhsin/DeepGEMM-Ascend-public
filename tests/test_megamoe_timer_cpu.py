@@ -377,8 +377,13 @@ class TimerTests(unittest.TestCase):
             self.assertEqual(events[timer.M0_DMA_SUBMIT]['dur'], 0.1)
             self.assertIn('AIV_DISPATCH_WAIT_0', events)
         raw.data[timer.M0_DISPATCH_PROBE_ENABLE] = 0
-        self.assertFalse(any(row[3] in (timer.M0_PREFIX_OBS, timer.M0_DMA_SUBMIT, timer.M0_METADATA_SIMT)
-                             for row in timer.decode(raw)))
+        head_families = (timer.M0_PREFIX_OBS, timer.M0_DMA_SUBMIT, timer.M0_METADATA_SIMT)
+        # v15 在符合形状的计时调用中始终采 M0 头开销，mode 只切换实验路径。
+        self.assertEqual({row[3] for row in timer.decode(raw) if row[3] in head_families},
+                         set(head_families))
+        for lane in range(timer.N_CORE_COUNT):
+            raw.data[lane * timer.COUNTERS_PER_CORE + timer.VERSION_OFFSET] = 13
+        self.assertFalse(any(row[3] in head_families for row in timer.decode(raw)))
 
     def test_simt_head_decodes_negative_clock_values_and_signed_wrap(self):
         raw = Raw()

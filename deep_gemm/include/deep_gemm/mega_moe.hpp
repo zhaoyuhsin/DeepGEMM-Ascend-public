@@ -1322,7 +1322,21 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     if constexpr (kTimer and kLowLatency)
         if (num_tokens == 32)
             dispatch_probe_mode = timer.m0_dispatch_probe_mode();
-    const bool observe_prefix = kProbeM0Prefix and (dispatch_probe_mode & 2) != 0;
+    constexpr bool kPushPilotShape = kProbeM0Prefix and kConfig.num_ranks == 32 and
+        kNumAICores == 32 and kConfig.num_experts == 192 and kConfig.num_max_tokens_per_rank == 32 and
+        kConfig.num_topk == 6 and kConfig.hidden == 5120 and kConfig.intermediate_hidden == 2304 and
+        kConfig.num_shared_experts == 1;
+    const bool push_first_expert = kPushPilotShape and
+        (dispatch_probe_mode == 6 or dispatch_probe_mode == 10);
+    constexpr uint32_t kPushPacketBytes = 512, kPushDataBytes = 480;
+    constexpr uint32_t kPushActPackets = 10, kPushPackets = kPushActPackets + 1;
+    constexpr uint32_t kPushActTailBytes = 320, kPushScaleBytes = 160;
+    constexpr uint32_t kPushWireBytes = kPushPackets * kPushPacketBytes;
+    static_assert(not kPushPilotShape or
+        (kPushActPackets * kPushDataBytes + kPushActTailBytes == kConfig.hidden and
+         kPushActTailBytes + kPushScaleBytes == kPushDataBytes and
+         kPushScaleBytes == kConfig.num_input_sf_pairs * sizeof(int16_t)));
+    const bool observe_prefix = kProbeM0Prefix;
     M0PrefixHead m0_prefix;
 
     constexpr uint32_t kNumOutputSFPairs = 2;
@@ -1350,7 +1364,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     constexpr ub_ptr<int16_t> ub_pull_sf(1, aligned(kConfig.num_input_sf_pairs * sizeof(int16_t), kNumUBAlignmentBytes) / sizeof(int16_t),
                                          ub_pull_token.offset(kNumPullStages));
 
-    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, aligned(ub_pull_sf.offset(kNumPullStages), kNumUBAlignmentBytes));
+    constexpr ub_ptr<uint8_t> ub_inbox_wire(1, kPushPilotShape ? kPushWireBytes : 0,
+        aligned(ub_pull_sf.offset(kNumPullStages), kPushPilotShape ? kPushPacketBytes : kNumUBAlignmentBytes));
+    constexpr ub_ptr<int64_t> ub_offsets(1, kConfig.num_ranks, ub_inbox_wire.offset(1));
 
     // Progress stays separate; push and early reduction share only the optional stages
     constexpr ub_ptr<uint32_t> ub_progress_delta(1, kNumUBAlignmentBytes / sizeof(uint32_t), aligned(ub_offsets.offset(1), kNumUBAlignmentBytes));
@@ -1388,6 +1404,74 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
     asc_sync_data_barrier(DSB_UB);
     copy_gm_to_ub(ub_offsets.template ptr<uint8_t>(), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, kConfig.num_ranks * sizeof(int64_t), kConfig.num_ranks * sizeof(int64_t));
     notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+    const auto inbox_row = [&](uint32_t peer, uint32_t token) __aicore__ {
+        const uint64_t row = (active_bank * kConfig.num_ranks + peer) * kConfig.num_max_tokens_per_rank + token;
+        return buffer + kWorkspace.num_aligned_bytes + row * kPushWireBytes;
+    };
+    if constexpr (kPushPilotShape) {
+        if (push_first_expert) {
+            // 每个发送 AIV1 拥有一个源 token。收端 e0 的 Count/Route 同时走原控制面。
+            wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+            const auto send_token = [&](uint32_t token, uint32_t destinations) __aicore__ {
+                const auto acts = reinterpret_cast<__gm__ uint8_t*>(
+                    kWorkspace.input.acts.data.get_ptr(buffer, static_cast<uint64_t>(token) * kConfig.hidden));
+                const auto sf = reinterpret_cast<__gm__ uint8_t*>(kWorkspace.input.acts.sf.get_ptr(
+                    buffer, static_cast<uint64_t>(token) * kConfig.num_input_sf_pairs));
+                constexpr uint32_t kTailOffset = kPushActPackets * kPushPacketBytes;
+                copy_gm_to_ub(ub_inbox_wire, acts, kPushActPackets, kPushDataBytes,
+                              kPushDataBytes, kPushPacketBytes);
+                copy_gm_to_ub(ub_inbox_wire.ptr() + kTailOffset, acts + kPushActPackets * kPushDataBytes,
+                              1, kPushActTailBytes, kPushActTailBytes);
+                copy_gm_to_ub(ub_inbox_wire.ptr() + kTailOffset + kPushActTailBytes,
+                              sf, 1, kPushScaleBytes, kPushScaleBytes);
+                notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                #pragma unroll
+                for (uint32_t packet = 0; packet < kPushPackets; ++packet) {
+                    auto tag = reinterpret_cast<__ubuf__ uint64_t*>(
+                        ub_inbox_wire.ptr() + packet * kPushPacketBytes + kPushDataBytes);
+                    tag[0] = current_epoch;
+                    tag[1] = tag[2] = tag[3] = 0;
+                }
+                asc_sync_data_barrier(DSB_UB);
+                for (uint32_t peer = 0; peer < kConfig.num_ranks; ++peer) {
+                    if ((destinations & (uint32_t{1} << peer)) != 0) {
+                        const auto dst = layout::SymBuffer::map(inbox_row(rank_idx, token), peer, ub_offsets.ptr());
+                        copy_ub_to_gm(dst, ub_inbox_wire, 1, kPushWireBytes, kPushWireBytes, kWriteThroughShare);
+                    }
+                }
+                // 完成事件仅用于本核 UB 复用。收端通过同一 512B 包里的 epoch 验证到达。
+                notify<PIPE_MTE3, PIPE_S>(kCommDone);
+                wait<PIPE_MTE3, PIPE_S>(kCommDone);
+            };
+            if (dispatch_probe_mode == 10) {
+                // 用实际 TopK 分工。balanced 下最早的 32 条 e0 路由恰好各占一核。
+                for (uint32_t flat = core_idx; flat < num_tokens * kConfig.num_topk; flat += kNumAICores) {
+                    const auto id = asc_load_dev(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, flat));
+                    if (id >= kConfig.num_experts or id % 6 != 0)
+                        continue;
+                    const uint32_t token = flat / kConfig.num_topk;
+                    bool first = true;
+                    for (uint32_t prior = token * kConfig.num_topk; prior < flat; ++prior)
+                        first &= asc_load_dev(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(buffer, prior)) != id;
+                    // 同 token 同专家重复时，只允许最早的槽位写同一 inbox 行。
+                    if (first)
+                        send_token(token, uint32_t{1} << (id / 6));
+                }
+            } else {
+                uint32_t destinations = 0;
+                #pragma unroll
+                for (uint32_t route = 0; route < kConfig.num_topk; ++route) {
+                    const auto id = asc_load_dev(kWorkspace.input.topk_idx.template get_ptr<uint32_t>(
+                        buffer, core_idx * kConfig.num_topk + route));
+                    if (id < kConfig.num_experts and id % 6 == 0)
+                        destinations |= uint32_t{1} << (id / 6);
+                }
+                if (destinations != 0)
+                    send_token(core_idx, destinations);
+            }
+        }
+    }
 #if DEEP_GEMM_COMBINE_URMA
     static_assert(kLowLatency and layout::supports_combine_urma(kConfig.num_ranks));
     using JettyState = urma::State<kConfig.num_ranks>;
@@ -1465,7 +1549,8 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     if (observe_prefix)
         m0_prefix.offsets_wait = static_cast<int64_t>(asc_get_system_cycle());
-    wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+    if (not push_first_expert)
+        wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
     if (observe_prefix)
         m0_prefix.offsets_ready = static_cast<int64_t>(asc_get_system_cycle());
     const auto publish_block_progress = [&](layout::ProgressStage stage, uint32_t slot_idx) __aicore__ {
@@ -1518,9 +1603,17 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
 
     // Burst the initial routed pull in low-latency mode
     const auto advance_dispatch_pull = [&]() __aicore__ {
-        const bool observe_head = (dispatch_probe_mode & 2) != 0 and pull.pool_block_idx == 0;
+        const bool observe_head = kProbeM0Prefix and pull.pool_block_idx == 0;
         int64_t prefix_observed = 0, dma_begin = 0, dma_end = 0;
         uint32_t dma_peer = 0, dma_slot = 0;
+        const bool direct_lookup_enabled = (dispatch_probe_mode & 2) != 0 and
+            kLowLatency and kConfig.num_ranks == 32 and kConfig.num_max_tokens_per_rank == 32 and
+            num_tokens == 32 and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and
+            pull.pool_block_idx == 0;
+        const auto has_source_map = [&]() __aicore__ {
+            return direct_lookup_enabled and pull.expert.local_expert_idx == 0 and
+                pull.expert.num_expert_tokens <= comm::kDirectSourceRows;
+        };
         if (pull.m_idx_in_block == core_idx) {
             // Reuse input rows after all Linear1 N-blocks finish
             if (pull.pool_block_idx >= kConfig.get_num_ring_blocks() and
@@ -1542,8 +1635,9 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 prefix_observed = static_cast<int64_t>(asc_get_system_cycle());
             if (expert_m_begin == 0 or (kConfig.pod_union_fixed_m and not lag_enabled)) {
                 pull.src_m_end = kWorkspace.expert_src_m_end.get_ptr(buffer, pull.expert.local_expert_idx * kConfig.src_m_end_gm_stride);
-                for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
-                    __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
+                if (not has_source_map())
+                    for (uint32_t src_rank_idx = 0; src_rank_idx < kConfig.num_ranks; src_rank_idx += kDCacheLineBytes / sizeof(uint32_t))
+                        __asc_aicore::asc_dcci_single(pull.src_m_end + src_rank_idx);
             }
             if (kConfig.pod_union_fixed_m and not lag_enabled) {
                 const auto rows = sched::get_pod_v4_rows(buffer, pull.expert, expert_m_begin, pull.valid_m, v4_group);
@@ -1587,10 +1681,36 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             const uint32_t stage_idx = pull.stage_idx;
             const uint64_t pool_m_idx = static_cast<uint64_t>(pull.pool_block_idx) * BLOCK_M + m_idx_in_block;
             const uint64_t ring_m_idx = kConfig.get_ring_m_idx(pull.pool_block_idx, m_idx_in_block);
-            while (pull.src_m_idx + pull.src_prefix >= pull.src_m_end[pull.src_rank_idx])
-                ++ pull.src_rank_idx;
+            const uint32_t source_row = pull.src_m_idx + pull.src_prefix;
+            const bool binary_lookup = dispatch_probe_mode == 1 and
+                kLowLatency and kConfig.num_ranks == 32 and num_tokens == 32 and
+                not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m and
+                pull.pool_block_idx == 0;
+            uint32_t mapped_slot = 0;
+            if (has_source_map()) {
+                const uint32_t source = asc_load_dev(
+                    comm::direct_source_row<kWorkspace>(buffer, active_bank, source_row));
+                pull.src_rank_idx = source >> 16;
+                mapped_slot = source & 0xffffu;
+            } else if (binary_lookup and source_row >= pull.src_m_end[pull.src_rank_idx]) {
+                // 等于某段的结束位置时跳过该段，也跳过连续的零 count。
+                uint32_t lo = pull.src_rank_idx + 1;
+                uint32_t hi = kConfig.num_ranks;
+                while (lo < hi) {
+                    const uint32_t mid = lo + (hi - lo) / 2;
+                    if (source_row < pull.src_m_end[mid])
+                        hi = mid;
+                    else
+                        lo = mid + 1;
+                }
+                pull.src_rank_idx = lo;
+            } else {
+                while (source_row >= pull.src_m_end[pull.src_rank_idx])
+                    ++ pull.src_rank_idx;
+            }
             const uint32_t src_rank_idx = pull.src_rank_idx;
-            const uint32_t peer_begin = src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix;
+            const uint32_t peer_begin = has_source_map() ? pull.src_m_idx - mapped_slot :
+                (src_rank_idx == 0 ? 0 : pull.src_m_end[src_rank_idx - 1] - pull.src_prefix);
             const uint32_t src_slot_idx = pull.src_m_idx - peer_begin;
 
             consume_src_row();
@@ -1659,35 +1779,83 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
                 dispatch_rows += rows;
                 dispatch_pairs += rows == 2;
             }
-            if (observe_head and dma_begin == 0)
-                dma_begin = static_cast<int64_t>(asc_get_system_cycle());
-            copy_gm_to_ub(ub_pull_token[stage_idx],
-                          kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
-                          rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
-            copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
-                          kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
-                          rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
-                          kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-            if (observe_head and dma_begin != 0 and dma_end == 0) {
-                dma_end = static_cast<int64_t>(asc_get_system_cycle());
-                dma_peer = src_rank_idx;
-                dma_slot = src_slot_idx;
-            }
-            // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
-            notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+            // 仅 e0 最多一行/核时使用 inbox。其它专家和 e0 多块输入走原 Pull。
+            const bool use_inbox = push_first_expert and pull.expert.local_expert_idx == 0 and
+                pull.expert.num_expert_tokens <= kNumAICores and rows == 1;
+            if (use_inbox) {
+                const auto wire = inbox_row(src_rank_idx, src_token_idx);
+                const auto wire_words = reinterpret_cast<__ubuf__ uint64_t*>(ub_inbox_wire.ptr());
+                // 每次从本卡读同批包的末尾标记。只用 epoch 与本轮一致的帧。
+                comm::wait_until([&]() __aicore__ {
+                    copy_gm_to_ub(ub_inbox_wire, wire + kPushDataBytes, kPushPackets,
+                                  kNumUBAlignmentBytes, kPushPacketBytes, kNumUBAlignmentBytes,
+                                  asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                    notify<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                    wait<PIPE_MTE2, PIPE_S>(kPeerOffsetsFull);
+                    uint64_t mismatch = 0;
+                    #pragma unroll
+                    for (uint32_t packet = 0; packet < kPushPackets; ++packet)
+                        mismatch |= wire_words[packet * kNumUBAlignmentBytes / sizeof(uint64_t)] ^ current_epoch;
+                    return mismatch == 0;
+                }, [&]() __aicore__ {
+                    __asc_aicore::printf("MegaMoE Push inbox timeout: rank=%u core=%u src=%u token=%u epoch=%llu\n",
+                                         rank_idx, core_idx, src_rank_idx, src_token_idx, current_epoch);
+                });
+                if (observe_head and dma_begin == 0)
+                    dma_begin = static_cast<int64_t>(asc_get_system_cycle());
+                copy_gm_to_ub(ub_inbox_wire.ptr(), wire, 1, kPushWireBytes, kPushWireBytes,
+                              asc_load_l2_cache_mode::NOTALLOC_KEEP);
+                if (observe_head and dma_begin != 0 and dma_end == 0) {
+                    dma_end = static_cast<int64_t>(asc_get_system_cycle());
+                    dma_peer = src_rank_idx;
+                    dma_slot = src_slot_idx;
+                }
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                const auto dst_acts = reinterpret_cast<__gm__ uint8_t*>(
+                    kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden));
+                const auto dst_sf = reinterpret_cast<__gm__ uint8_t*>(
+                    kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs));
+                copy_ub_to_gm(dst_acts, ub_ptr<uint8_t>(kPushActPackets, kPushPacketBytes, ub_inbox_wire.addr),
+                              kPushActPackets, kPushDataBytes, kPushDataBytes, kWriteThroughShare);
+                constexpr uint32_t kTailOffset = kPushActPackets * kPushPacketBytes;
+                copy_ub_to_gm(dst_acts + kPushActPackets * kPushDataBytes,
+                              ub_inbox_wire.ptr() + kTailOffset, 1, kPushActTailBytes, kPushActTailBytes, kWriteThroughShare);
+                copy_ub_to_gm(dst_sf, ub_inbox_wire.ptr() + kTailOffset + kPushActTailBytes,
+                              1, kPushScaleBytes, kPushScaleBytes, kWriteThroughShare);
+                notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+            } else {
+                if (observe_head and dma_begin == 0)
+                    dma_begin = static_cast<int64_t>(asc_get_system_cycle());
+                copy_gm_to_ub(ub_pull_token[stage_idx],
+                              kWorkspace.input.acts.data.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.hidden),
+                              rows, kConfig.hidden, src_stride * kConfig.hidden, kConfig.hidden,
+                              kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM);
+                copy_gm_to_ub(ub_pull_sf[stage_idx].ptr(),
+                              kWorkspace.input.acts.sf.get_ptr(remote_base, static_cast<uint64_t>(src_token_idx) * kConfig.num_input_sf_pairs),
+                              rows, kConfig.num_input_sf_pairs, src_stride * sf_bytes,
+                              kLowLatency ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+                if (observe_head and dma_begin != 0 and dma_end == 0) {
+                    dma_end = static_cast<int64_t>(asc_get_system_cycle());
+                    dma_peer = src_rank_idx;
+                    dma_slot = src_slot_idx;
+                }
+                // 一个 Full 覆盖整个 MTE2 批次，MTE3 最后归还两份 Empty。
+                notify<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
 
-            // Stage routed inputs
-            wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
-                          ub_pull_token[stage_idx].ptr(), rows, kConfig.hidden,
-                          dst_stride * kConfig.hidden, kWriteThroughShare);
-            copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
-                          ub_pull_sf[stage_idx].ptr(), rows, kConfig.num_input_sf_pairs,
-                          dst_stride * sf_bytes, kWriteThroughShare);
-            notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
-            if (rows == 2)
-                notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
+                // Stage routed inputs
+                wait<PIPE_MTE2, PIPE_MTE3>(kPullFull, stage_idx);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.data.get_ptr(buffer, ring_m_idx * kConfig.hidden),
+                              ub_pull_token[stage_idx].ptr(), rows, kConfig.hidden,
+                              dst_stride * kConfig.hidden, kWriteThroughShare);
+                copy_ub_to_gm(kWorkspace.routed.l1_acts.sf.get_ptr(buffer, ring_m_idx * kConfig.num_input_sf_pairs),
+                              ub_pull_sf[stage_idx].ptr(), rows, kConfig.num_input_sf_pairs,
+                              dst_stride * sf_bytes, kWriteThroughShare);
+                notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx);
+                if (rows == 2)
+                    notify<PIPE_MTE3, PIPE_MTE2>(kPullEmpty, stage_idx + 1);
+
+            }
 
             const auto store_route = [&](uint64_t dst, uint64_t metadata) __aicore__ {
                 const uint32_t topk_idx = static_cast<uint32_t>(metadata);
@@ -1704,7 +1872,7 @@ __aicore__ inline void aiv1_epilogue_comm(__gm__ uint8_t* buffer, __gm__ rmsnorm
             if (not kConfig.pod_union_fixed_m or not v4_mixed or v4_pass == 1) {
                 bool observe_m0 = false;
                 if constexpr (kTimer) {
-                    observe_m0 = (dispatch_probe_mode & 1) != 0 and pull.pool_block_idx == 0;
+                    observe_m0 = false;  // 四条实验路径共用被动采图
                     if (observe_m0)
                         notify<PIPE_MTE3, PIPE_S>(kDispatchM0PayloadDone);
                 }
@@ -2344,15 +2512,23 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
     if (subblock_idx == 0) {
         timer.start(AIV_METADATA);
         __gm__ int64_t* meta_probe = nullptr;
-        if constexpr (kTimer and kLowLatency and kNumExperts / kNumRanks == 6)
-            if (num_tokens == 32 and core_idx == 0 and (timer.m0_dispatch_probe_mode() & 2) != 0)
+        bool priority_e0 = false;
+        bool direct_lookup = false;
+        if constexpr (kTimer and kLowLatency and kNumExperts / kNumRanks == 6) {
+            if (num_tokens == 32 and core_idx == 0)
                 meta_probe = timer.m0_metadata_slots();
+            if constexpr (kNumRanks == 32 and not kConfig.pod_union_phases and not kConfig.pod_union_fixed_m) {
+                priority_e0 = num_tokens == 32 and timer.m0_dispatch_probe_mode() == 3;
+                direct_lookup = num_tokens == 32 and kConfig.num_max_tokens_per_rank == 32 and
+                    (timer.m0_dispatch_probe_mode() & 2) != 0;
+            }
+        }
         copy_gm_to_ub(reinterpret_cast<__ubuf__ uint8_t*>(ub_offsets), reinterpret_cast<__gm__ uint8_t*>(sym_buffer.offsets), 1, sizeof(ub_offsets), sizeof(ub_offsets));
         notify<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         wait<PIPE_MTE2, PIPE_V>(kOffsetsFull);
         asc_vf_call<comm::build_metadata<kWorkspace, kLowLatency, kTimer>>(
             dim3(layout::kNumDispatchThreads, 1, 1), buffer, num_tokens, rank_idx,
-            core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe);
+            core_idx, ub_offsets, cumulative_local_expert_recv_stats, meta_probe, priority_e0, direct_lookup);
     }
 
     // Both AIVs own round-robin tokens and reduce as their producers finish

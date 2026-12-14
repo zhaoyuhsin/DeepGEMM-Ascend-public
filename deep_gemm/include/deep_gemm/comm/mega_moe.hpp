@@ -144,11 +144,25 @@ __aicore__ inline uint32_t build_pod_v4_schedule(__gm__ uint8_t* buffer, uint32_
 }
 
 // Dispatch, source prefixes, and optional reverse mapping share one VF lifetime
+// 每个专家复用源 rank 0 的路由分区末尾 16 个 64 位槽。
+// capacity=32 时，发送方最多写 32×TopK 项，与这 16 个槽隔离。
+constexpr uint32_t kDirectSourceRows = 32;
+
+template <const auto& kWorkspace>
+__aicore__ constexpr __gm__ uint32_t* direct_source_row(
+    __gm__ uint8_t* buffer, uint64_t bank, uint32_t row) {
+    constexpr uint32_t map_begin = layout::kNumFastSrcSlotsPerExpert - kDirectSourceRows / 2;
+    const auto idx = kWorkspace.config.get_src_metadata_idx(
+        0, 0, map_begin + row / 2, layout::kNumFastSrcSlotsPerExpert);
+    return kWorkspace.fast_src_metadata.template get_ptr<uint32_t>(
+        buffer, bank * layout::kFastSrcMetadataBankElems + idx) + row % 2;
+}
+
 template <const auto& kWorkspace, bool kLowLatency, bool kTimer>
 __simt_vf__ __aicore__ __launch_bounds__(layout::kNumDispatchThreads)
 void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx,
                      __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats,
-                     __gm__ int64_t* metadata_probe) {
+                     __gm__ int64_t* metadata_probe, bool priority_e0, bool direct_lookup) {
     constexpr auto& kConfig = kWorkspace.config;
     constexpr uint32_t kNumExpertsPerRank = kConfig.num_experts / kConfig.num_ranks;
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
@@ -229,8 +243,8 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             if constexpr (not kLowLatency)
                 asc_threadfence();
         }
-        const auto send_counts = [&]() __aicore__ __simt_callee__ {
-            for (uint32_t expert_idx = expert_begin + thread_idx; expert_idx < expert_end; expert_idx += layout::kNumDispatchThreads) {
+        const auto send_counts = [&](uint32_t begin, uint32_t end) __aicore__ __simt_callee__ {
+            for (uint32_t expert_idx = begin + thread_idx; expert_idx < end; expert_idx += layout::kNumDispatchThreads) {
                 const auto remote_base = layout::SymBuffer::map(buffer, expert_idx / kNumExpertsPerRank, ub_offsets);
                 asc_stcg(kWorkspace.expert_recv_count.get_ptr(remote_base,
                     meta_bank * layout::kNumMaxExperts + kConfig.get_expert_recv_idx(rank_idx, expert_idx % kNumExpertsPerRank)),
@@ -239,37 +253,50 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     count_issued = clock64();
             }
         };
-        if constexpr (kLowLatency)
-            send_counts();
         // Each warp sends one expert at a time
         constexpr uint32_t kNumWarps = layout::kNumDispatchThreads / kNumThreadsPerWarp;
         const uint32_t lane_idx = thread_idx % kNumThreadsPerWarp;
 
-        for (uint32_t expert_idx = expert_begin + thread_idx / kNumThreadsPerWarp;
-             expert_idx < expert_end; expert_idx += kNumWarps) {
-            const uint32_t num_send_tokens = ub_expert_send_count[expert_idx];
-            if constexpr (kLowLatency)
-                assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
-            const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
-            const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
-            const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
-            const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
+        const auto send_routes = [&](uint32_t begin, uint32_t end) __aicore__ __simt_callee__ {
+            for (uint32_t expert_idx = begin + thread_idx / kNumThreadsPerWarp;
+                 expert_idx < end; expert_idx += kNumWarps) {
+                const uint32_t num_send_tokens = ub_expert_send_count[expert_idx];
+                if constexpr (kLowLatency)
+                    assert(num_send_tokens <= layout::kNumFastSrcSlotsPerExpert);
+                const uint32_t dst_rank_idx = expert_idx / kNumExpertsPerRank;
+                const uint32_t local_expert_idx = expert_idx % kNumExpertsPerRank;
+                const auto remote_base = layout::SymBuffer::map(buffer, dst_rank_idx, ub_offsets);
+                const auto token_topk_idx_ptr = expert_token_topk_idx + static_cast<uint64_t>(expert_idx) * kConfig.num_src_slots_per_expert;
 
-            // Ship route weights with indices to avoid per-route remote Scalar reads
-            for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
-                const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
-                const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
-                const auto dst_meta_ptr = kLowLatency
-                    ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
-                        meta_bank * layout::kFastSrcMetadataBankElems +
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
-                    : kWorkspace.src_token_metadata.get_ptr(remote_base,
-                        kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
-                asc_stcg(dst_meta_ptr,
-                    (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
-                if (observe and expert_idx == 0 and slot_idx == 0)
-                    route_issued = clock64();
+                // Ship route weights with indices to avoid per-route remote Scalar reads
+                for (uint32_t slot_idx = lane_idx; slot_idx < num_send_tokens; slot_idx += kNumThreadsPerWarp) {
+                    const uint32_t token_topk_idx = token_topk_idx_ptr[slot_idx];
+                    const uint32_t weight_bits = *kWorkspace.input.topk_weights.template get_ptr<uint32_t>(buffer, token_topk_idx);
+                    const auto dst_meta_ptr = kLowLatency
+                        ? kWorkspace.fast_src_metadata.get_ptr(remote_base,
+                            meta_bank * layout::kFastSrcMetadataBankElems +
+                            kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, layout::kNumFastSrcSlotsPerExpert))
+                        : kWorkspace.src_token_metadata.get_ptr(remote_base,
+                            kConfig.get_src_metadata_idx(local_expert_idx, rank_idx, slot_idx, 0));
+                    asc_stcg(dst_meta_ptr,
+                        (static_cast<uint64_t>(weight_bits) << 32) | (kLowLatency ? layout::kRecordArrivalBit : 0) | token_topk_idx);
+                    if (observe and expert_idx == 0 and slot_idx == 0)
+                        route_issued = clock64();
+                }
             }
+        };
+        if (priority_e0) {
+            // 实验限定 EP32、每目的卡六个专家。每个发送核的第一项是该卡 e0。
+            // 核内先提交 e0 的 count 和路由，再放行其余专家的提交。
+            send_counts(expert_begin, expert_begin + 1);
+            send_routes(expert_begin, expert_begin + 1);
+            asc_syncthreads();
+            send_counts(expert_begin + 1, expert_end);
+            send_routes(expert_begin + 1, expert_end);
+        } else {
+            if constexpr (kLowLatency)
+                send_counts(expert_begin, expert_end);
+            send_routes(expert_begin, expert_end);
         }
         if constexpr (not kLowLatency) {
             if (core_idx != 0 and thread_idx == 0)
@@ -277,7 +304,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                     __asc_simt_vf::printf("MegaMoE local route initialization timeout: rank=%u core=%u\n", rank_idx, core_idx));
             asc_threadfence();
             asc_syncthreads();
-            send_counts();
+            send_counts(expert_begin, expert_end);
         }
     }
 
@@ -302,6 +329,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
                 prefix &= layout::kCountValueMask;
                 *kWorkspace.expert_recv_stats.get_ptr(buffer, src_rank_idx * kNumExpertsPerRank + local_expert_idx) = prefix;
             }
+            const uint32_t source_count = prefix;
             const uint32_t nonempty = prefix != 0;
             num_src_ranks += asc_reduce_add(nonempty);
             // The existing warp reduction observes the last wave's count loads and count clears.
@@ -319,6 +347,12 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             }
             prefix += carry;
             carry = asc_shfl(prefix, kNumThreadsPerWarp - 1);
+            if (direct_lookup and local_expert_idx == 0 and carry <= kDirectSourceRows) {
+                const uint32_t begin = prefix - source_count;
+                for (uint32_t row = begin; row < prefix; ++row)
+                    asc_stcg(direct_source_row<kWorkspace>(buffer, meta_bank, row),
+                             (src_rank_idx << 16) | (row - begin));
+            }
             if constexpr (kConfig.pod_union_phases or kConfig.pod_union_fixed_m) {
                 constexpr uint32_t kGroupRanks = kConfig.get_pod_union_group_ranks();
                 if constexpr (kGroupRanks < kNumThreadsPerWarp) {

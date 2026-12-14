@@ -77,14 +77,28 @@ class SymmBuffer:
         num_bytes, slice_input_buffers = _C.get_symm_buffer_size_for_mega_moe(
             group.size(), num_experts, num_max_tokens_per_rank, num_topk,
             hidden, intermediate_hidden, mma_type, activation, num_shared_experts, sync_mode)
+        # PR30 EP32/BS32 首专家 Push pilot 的 inbox 放在原 workspace 末尾。
+        # 2 banks * 32 sources * 32 token slots * 11 packets * 512 B。
+        push_shape = (group.size(), num_experts, num_max_tokens_per_rank, num_topk, hidden,
+                      intermediate_hidden, num_shared_experts, sync_mode)
+        self._push_inbox_start = num_bytes if push_shape == (32, 192, 32, 6, 5120, 2304, 1, 0) else None
+        push_inbox_bytes = 2 * 32 * 32 * 11 * 512
+        push_reserved_bytes = (push_inbox_bytes + (2 << 20) - 1) // (2 << 20) * (2 << 20)
         if base is None:
             rank_idx = group.rank()
+            allocation_bytes = num_bytes + (push_reserved_bytes if self._push_inbox_start is not None else 0)
             self.handle = _C.SymmBuffer(rank_idx, group.size(),
-                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), num_bytes)
+                                        group._get_backend(torch.device('npu')).get_hccl_comm_name(rank_idx), allocation_bytes)
             self.buffer = self.handle.buffer
+            if self._push_inbox_start is not None:
+                if self.buffer.data_ptr() % 512 != 0:
+                    raise RuntimeError('EP32 BS32 Push pilot requires a 512-byte aligned native allocation')
+                self.buffer[num_bytes:num_bytes + push_inbox_bytes].zero_()
         else:
             assert base.buffer is not None and base.handle is not None and base.group is group, 'Cannot reuse an invalid symmetric buffer'
             assert num_bytes <= base.buffer.nbytes, f'Requires {num_bytes} bytes, but the base buffer has {base.buffer.nbytes}'
+            if self._push_inbox_start is not None and base._push_inbox_start != self._push_inbox_start:
+                raise ValueError('EP32 BS32 Push pilot requires its exact-shape base buffer')
             # Shared scratch must be used in order, with inputs refilled for each layout
             self.buffer = base.buffer
             self.handle = base.handle

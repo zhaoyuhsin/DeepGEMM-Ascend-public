@@ -2,7 +2,7 @@
 
 namespace AscendTimer {
 // v13 adds AIV1 startup and prefix observations in the associated AIC lane's reserved count slots.
-constexpr int TIMER_PROTOCOL_VERSION = 13;
+constexpr int TIMER_PROTOCOL_VERSION = 15;
 enum FixedTiming {
     KERNEL_TIMING_IDX,
     AIV_METADATA,

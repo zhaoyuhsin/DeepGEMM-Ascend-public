@@ -10,7 +10,7 @@ import sys
 
 
 # Keep in sync with include/deep_gemm/mega_moe_timer.hpp.
-TIMER_PROTOCOL_VERSION = 13
+TIMER_PROTOCOL_VERSION = 15
 FIXED_NAMES = [
     'KERNEL_TIMING', 'AIV_METADATA', 'AIC_METADATA_WAIT', 'AIC_END_SYNC',
     'AIV_FINAL_CROSS_RANK_WAIT', 'AIV_OUTPUT_SYNC', 'AIV_FINAL_REDUCE_POLL',
@@ -133,7 +133,7 @@ def _work_tag(raw, core, family, index, base, protocol):
 def _decode(raw, rank):
     if len(raw) == TOTAL_BUFFER_SIZE:
         protocol = int(raw[VERSION_OFFSET])
-        if protocol not in (10, 11, 12, TIMER_PROTOCOL_VERSION):
+        if protocol not in (10, 11, 12, 13, TIMER_PROTOCOL_VERSION):
             raise ValueError(f'rank {rank}: unsupported timer version {protocol}')
     else:
         protocol = {V4_BUFFER_SIZE: 4, V8_BUFFER_SIZE: 8}.get(len(raw))
@@ -144,7 +144,7 @@ def _decode(raw, rank):
     counters_end = stride * N_CORE_COUNT
     count_end = counters_end + N_CORE_COUNT * DYNAMIC_ITER_PER_CORE
     tags = TAG_FAMILIES_V4 if protocol == 4 else TAG_FAMILIES
-    passive_head = protocol >= 12 and (int(raw[M0_DISPATCH_PROBE_ENABLE]) & 2) != 0
+    passive_head = protocol == 15 or (protocol >= 12 and (int(raw[M0_DISPATCH_PROBE_ENABLE]) & 2) != 0)
     events = []
     for lane in range(N_CORE_COUNT):
         core, lane_idx = divmod(lane, len(LANES))
