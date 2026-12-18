@@ -2649,7 +2649,8 @@ __global__ __mix__(1, 2) void mega_moe_impl(__gm__ rmsnorm_type* output, __gm__ 
         uint32_t phase0_blocks = 0;
         if constexpr (kConfig.pod_union_phases)
             phase0_blocks = asc_load_dev(kWorkspace.pod_phase0_blocks.get_ptr(buffer));
-        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm, kInterleaveNZ>(
+        aiv0_weight_pipeline<kWorkspace, kLowLatency, kRMSNorm,
+            kInterleaveNZ or (kLowLatency and kNumRanks == 64 and kNumExperts == 576 and kNumMaxTokensPerRank == 96)>(
             buffer, output, num_tokens, rank_idx, active_bank, reduce, num_routed_m_blocks, phase0_blocks, weights, core_idx, rms_weight, rms_eps, timer);
 #endif
         if constexpr (kLowLatency and not kSentinel) {
