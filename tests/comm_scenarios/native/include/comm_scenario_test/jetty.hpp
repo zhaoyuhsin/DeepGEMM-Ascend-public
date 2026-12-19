@@ -51,7 +51,8 @@ struct Jetty {
 
     // Each caller-owned stage has kNumWQEPerStage slots, with NOP in the last slot.
     __aicore__ void init(__gm__ void* channels, uint32_t core_idx,
-                         uint32_t lane_override = UINT32_MAX, uint32_t num_owners = kNumAICores) {
+                         uint32_t lane_override = UINT32_MAX, uint32_t num_owners = kNumAICores,
+                         uint32_t first_peer = 0, uint32_t peer_stride = 1) {
         if constexpr (kNumRanks == 1) {
             state->head = state->committed_head = state->start_head = 0;
             state->completions = state->completed = 0;
@@ -91,7 +92,9 @@ struct Jetty {
         state->completions = static_cast<uint32_t>(packed_head >> 32);
         state->completed = asc_load_dev(reinterpret_cast<__gm__ uint32_t*>(state->cq_tail));
 
-        for (uint32_t peer_idx = 0; peer_idx < kNumRanks; ++ peer_idx) {
+        // Sparse initialization is only for senders restricted to this residue class.
+        assert(peer_stride > 0 && first_peer < kNumRanks);
+        for (uint32_t peer_idx = first_peer; peer_idx < kNumRanks; peer_idx += peer_stride) {
             auto& peer = state->peers[peer_idx];
             const auto handle = asc_load_dev(table + num_owners + peer_idx);
             peer.size = 0;

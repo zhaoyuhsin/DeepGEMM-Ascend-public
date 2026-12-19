@@ -1,0 +1,17 @@
+{"id":"Pidle0","batch":"P","topology":"local","aiv":32,"bytes_per_aiv":65536,"path":"MTE2","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfwd0","batch":"P","topology":"pair","aiv":32,"bytes_per_aiv":65536,"path":"MTE2","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfwd1","batch":"P","topology":"pair","aiv":32,"bytes_per_aiv":65536,"path":"MTE3","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfwd2","batch":"P","topology":"pair","aiv":32,"bytes_per_aiv":65536,"path":"URMA_READ","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfwd3","batch":"P","topology":"pair","aiv":32,"bytes_per_aiv":65536,"path":"URMA_WRITE","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prev0","batch":"P","topology":"pair_reverse","aiv":32,"bytes_per_aiv":65536,"path":"MTE2","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prev1","batch":"P","topology":"pair_reverse","aiv":32,"bytes_per_aiv":65536,"path":"MTE3","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prev2","batch":"P","topology":"pair_reverse","aiv":32,"bytes_per_aiv":65536,"path":"URMA_READ","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prev3","batch":"P","topology":"pair_reverse","aiv":32,"bytes_per_aiv":65536,"path":"URMA_WRITE","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfan0","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":65536,"path":"MTE2","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfan1","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":65536,"path":"MTE3","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfan2","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":65536,"path":"URMA_READ","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Pfan3","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":65536,"path":"URMA_WRITE","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prow0","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":7392,"path":"MTE2","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prow1","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":7392,"path":"MTE3","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prow2","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":7392,"path":"URMA_READ","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}
+{"id":"Prow3","batch":"P","topology":"fan64","aiv":32,"bytes_per_aiv":7392,"path":"URMA_WRITE","mode":"burst","layout":"contiguous","warmup":4,"rounds":56}

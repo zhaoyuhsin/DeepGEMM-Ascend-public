@@ -116,6 +116,56 @@ static void launch_sleep_until(uint64_t deadline, int64_t* cycles) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     using namespace comm_scenario_test;
     m.doc() = "Isolated communication scenario test operators";
+    m.def("_dispatch96", [](const TestBuffer& h, torch::Tensor trace, uint32_t mode, uint32_t slots,
+                            uint32_t grouped, uint32_t pack, uint32_t lane, uint32_t window, uint32_t probe) {
+        TORCH_CHECK(h.buffer_ptrs.size()==64 && h.buffer.numel()>=16*1024*1024 &&
+                    trace.device()==h.buffer.device() && trace.is_contiguous() && trace.scalar_type()==torch::kInt64 &&
+                    trace.numel()==64*9*12, "invalid BS96 storage");
+        TORCH_CHECK(mode<=24 && slots>=2 && slots<=8 && (pack==1 || pack==2) &&
+                    lane<=2 && window<=9 && probe<=1, "invalid BS96 options");
+        TORCH_CHECK(pack==1 || (mode==2 || mode==3), "pack2 requires URMA");
+        TORCH_CHECK(mode<2 || (mode>=5 && mode<=14) || h.scenario_urma, "missing URMA channels");
+        TORCH_CHECK(mode>=14 ? (grouped==0 || (grouped>=8 && grouped<=28 && grouped%4==0)) :
+                    (mode<6 ? grouped<3 : grouped==0), "invalid BS96 owner split");
+        TORCH_CHECK(mode<14 || (window>=2 && !probe), "split mode needs a window >= 2 and light counters");
+        const c10::DeviceGuard guard(h.buffer.device());
+        deep_jit::ascend::CompilerOptions opt;
+        opt.extra_bisheng_flags.emplace_back("-std=c++17");
+        auto kernel=jit().compile("dispatch96",R"(
+#include <comm_scenario_test/dispatch96.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&comm_scenario_test::d96::run<64>);
+}
+)",opt);
+        if (!window) return; // compile only, before the timed collective
+        jit().launch(kernel,{.stream=c10_npu::getCurrentNPUStream(),.num_blocks=64,.num_ubuf_bytes=kUBBytes},
+                     h.buffer.data_ptr(),h.buffer_offsets.data_ptr<int64_t>(),
+                     h.scenario_urma ? h.scenario_urma->device_channels : nullptr,
+                     trace.data_ptr<int64_t>(),h.rank,mode,slots,grouped,pack,lane,window,probe);
+    });
+    m.def("_dynamic96", [](const TestBuffer& h, torch::Tensor trace, uint32_t mode, uint32_t slots,
+                            uint32_t grouped, uint32_t pack, uint32_t lane, uint32_t window, uint32_t probe) {
+        TORCH_CHECK(h.buffer_ptrs.size()==64 && h.buffer.numel()>=400*1024*1024 &&
+                    trace.device()==h.buffer.device() && trace.is_contiguous() && trace.scalar_type()==torch::kInt64 &&
+                    trace.numel()==64*9*12, "invalid BS96 storage");
+        TORCH_CHECK(mode<=3 && slots>=2 && slots<=8 && grouped<=2 && (pack==1 || pack==2) &&
+                    lane<=2 && window<=9 && probe<=3, "invalid dynamic BS96 options");
+        TORCH_CHECK(mode<2 || h.scenario_urma, "missing URMA channels");
+        const c10::DeviceGuard guard(h.buffer.device());
+        deep_jit::ascend::CompilerOptions opt;
+        opt.extra_bisheng_flags.emplace_back("-std=c++17");
+        auto kernel=jit().compile("dynamic96",R"(
+#include <comm_scenario_test/dynamic96.hpp>
+static void __instantiate() {
+    auto p = reinterpret_cast<void*>(&comm_scenario_test::dyn96::run<64>);
+}
+)",opt);
+        if (!window) return; // compile only, before the timed collective
+        jit().launch(kernel,{.stream=c10_npu::getCurrentNPUStream(),.num_blocks=64,.num_ubuf_bytes=kUBBytes},
+                     h.buffer.data_ptr(),h.buffer_offsets.data_ptr<int64_t>(),
+                     h.scenario_urma ? h.scenario_urma->device_channels : nullptr,
+                     trace.data_ptr<int64_t>(),h.rank,mode,slots,grouped,pack,lane,window,probe);
+    });
     m.def("init", [](const std::string& repo, const std::string& tests, const std::string& signature) {
         TORCH_CHECK(!jit_config.has_value(), "test extension already initialized");
         const auto root = std::filesystem::absolute(repo).lexically_normal();
