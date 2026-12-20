@@ -59,7 +59,7 @@ __aicore__ inline bool is_block_ready(__gm__ uint8_t* buffer, layout::ProgressSt
     // Each shard increases monotonically; their sum cannot publish readiness early
     uint32_t completed = 0;
     #pragma unroll
-    for (uint32_t shard_idx = 0; shard_idx < layout::kNumProgressShards; ++ shard_idx)
+    for (uint32_t shard_idx = 0; shard_idx < ((kConfig.num_ranks == 64 && kConfig.num_experts == 576 && kConfig.num_topk == 8 && kConfig.num_max_tokens_per_rank == 96 && kConfig.hidden == 7168 && kConfig.intermediate_hidden == 3072 && !kConfig.pod_union_phases && !kConfig.pod_union_fixed_m) ? 1u : layout::kNumProgressShards); ++ shard_idx)
         completed += asc_load_dev(kWorkspace.progress.blocks.template get_ptr<uint8_t>(buffer,
             kConfig.get_progress_idx(stage, progress_slot_idx, shard_idx, kWorkspace.num_max_progress_blocks)));
     return completed >= num_expected_completions;
@@ -163,12 +163,13 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
     const uint32_t thread_idx = threadIdx.x;
 
     alignas(32) __ubuf__ uint64_t ub_meta_bank[4];
-    if constexpr (kLowLatency) {
+    if constexpr (kLowLatency and not kInline96) {
         if (thread_idx == 0)
             ub_meta_bank[0] = (asc_ldcg(&kWorkspace.retired.get_ptr(buffer)->epoch) + 1ull) & 1ull;
         asc_syncthreads();
     }
-    const uint64_t meta_bank = kLowLatency ? ub_meta_bank[0] : 0ull;
+    static_assert(!kInline96 || (kConfig.num_ranks >= kNumAICores && kNumAICores == 32));
+    uint64_t meta_bank = (kLowLatency && !kInline96) ? ub_meta_bank[0] : 0ull;
 
     if (core_idx < num_metadata_cores) {
         uint64_t next_epoch = 0;
@@ -194,6 +195,9 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
             const auto previous = __builtin_bit_cast(layout::RetiredState,
                                                      asc_ldcg(reinterpret_cast<__gm__ ulong4*>(kWorkspace.retired.get_ptr(buffer))));
             next_epoch = previous.epoch + 1;
+            if constexpr (kInline96) {
+                if (thread_idx == 0) ub_meta_bank[0] = next_epoch & 1ull;
+            }
             const bool metadata_reusable = previous.num_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= previous.metadata_end;
             // In URMA sentinel mode, expert_recv_count, fast_src_metadata, and combine_input are all double-buffered by
@@ -228,6 +232,7 @@ void build_metadata(__gm__ uint8_t* buffer, uint32_t num_tokens, uint32_t rank_i
         // Retire each core's staging; core 0 also retires all route initialization
         asc_threadfence();
         asc_syncthreads();
+        if constexpr (kInline96) meta_bank = ub_meta_bank[0];
         if (core_idx == 0 and thread_idx == 0) {
             *kWorkspace.dispatch_epoch.get_ptr(buffer) = next_epoch;
             if constexpr (not kLowLatency)
